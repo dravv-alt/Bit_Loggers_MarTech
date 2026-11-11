@@ -246,10 +246,9 @@ class _CampaignDetailScreenState extends State<CampaignDetailScreen> {
     }
 
     final curVer = _campaign!.currentVersion;
-    final isMarketer = widget.api.currentUser.role == 'marketer';
-    final isReviewer = widget.api.currentUser.role == 'reviewer';
-    final isApproved = _campaign!.status == 'Approved';
-    final isSubmitted = _campaign!.status == 'Submitted';
+    final caps = CampaignStateMachine.evaluate(_campaign!, widget.api.currentUser);
+    final isScheduledOrApproved =
+        caps.stage == CampaignStage.approved || caps.stage == CampaignStage.scheduled;
 
     return Scaffold(
       backgroundColor: AppTheme.page,
@@ -270,11 +269,13 @@ class _CampaignDetailScreenState extends State<CampaignDetailScreen> {
           onPressed: () => Navigator.pop(context),
         ),
         title: Text(
-          isReviewer && isSubmitted ? 'Review Proposal' : (isApproved ? 'Schedule Flight' : 'Proposal Dossier'),
+          caps.canReview
+              ? 'Review Proposal'
+              : (caps.stage == CampaignStage.approved ? 'Schedule Flight' : 'Proposal Dossier'),
           style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: AppTheme.textPrimary, letterSpacing: -0.3),
         ),
         actions: [
-          if (isMarketer && curVer != null)
+          if (caps.canEdit && curVer != null)
             TextButton(
               onPressed: () {
                 Navigator.push(
@@ -300,12 +301,12 @@ class _CampaignDetailScreenState extends State<CampaignDetailScreen> {
           child: ListView(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
             children: [
-              // If Reviewer and Status == Submitted: show Review Decision
-              if (isReviewer && isSubmitted) ...[
+              // If user holds valid review capability on Submitted brief: show Review Decision
+              if (caps.canReview) ...[
                 _buildReviewerDecisionScreen(),
               ]
               // If Status == Approved or Scheduled: show Schedule status + full dossier tabs below
-              else if (isApproved || _campaign!.status == 'Scheduled') ...[
+              else if (isScheduledOrApproved) ...[
                 _buildScheduleStatusScreen(),
                 const SizedBox(height: 8),
                 _buildStandardDossierView(),

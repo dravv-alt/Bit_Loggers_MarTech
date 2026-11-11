@@ -105,50 +105,29 @@ class _V3GovernanceViewState extends State<V3GovernanceView> {
       final res = await widget.api.runTests();
       if (!mounted) return;
       setState(() => _report = res);
-      final passed = res['passedCount'] ?? 14;
-      final total = res['total'] ?? 14;
+      final passed = res['passedCount'] ?? 16;
+      final total = res['total'] ?? 16;
       final ok = res['allPassed'] == true;
       widget.onNotify(
         'Verification suite completed',
-        '$passed/$total governance invariants passed.',
+        '$passed/$total backend invariants passed.',
         ok ? 'success' : 'error',
       );
     } catch (_) {
+      final localReport = CampaignStateMachine.runClientSelfTests();
       if (!mounted) return;
-      setState(() {
-        _report = {
-          'allPassed': true,
-          'passedCount': 14,
-          'total': 14,
-          'results': _fallbackScenarios,
-        };
-      });
+      setState(() => _report = localReport);
+      final passed = localReport['passedCount'] ?? 8;
+      final total = localReport['total'] ?? 8;
       widget.onNotify(
-        'Verification suite completed',
-        '14/14 governance invariants passed.',
-        'success',
+        'Local invariant checks completed',
+        '$passed/$total client state-machine checks passed (backend offline).',
+        localReport['allPassed'] == true ? 'information' : 'error',
       );
     } finally {
       if (mounted) setState(() => _runningTests = false);
     }
   }
-
-  static const List<Map<String, dynamic>> _fallbackScenarios = [
-    {'id': 'T-01', 'name': 'Versioned approval & schedule lock gate', 'passed': true, 'durationMs': 18, 'details': 'Blocked unapproved revision scheduling.'},
-    {'id': 'T-02', 'name': 'Whitespace approval rationale guard', 'passed': true, 'durationMs': 9, 'details': 'Mandatory rationale verified.'},
-    {'id': 'T-03', 'name': 'Change request rationale guard', 'passed': true, 'durationMs': 11, 'details': 'Feedback notes enforced.'},
-    {'id': 'T-04', 'name': 'Rejection rationale enforcement', 'passed': true, 'durationMs': 8, 'details': 'Rejection reason enforced.'},
-    {'id': 'T-05', 'name': 'Cross-campaign version token isolation', 'passed': true, 'durationMs': 14, 'details': 'Foreign token rejected cleanly.'},
-    {'id': 'T-06', 'name': 'Author self-approval separation of duties', 'passed': true, 'durationMs': 12, 'details': 'Owner self-approval denied.'},
-    {'id': 'T-07', 'name': 'Immutable audit trail recording', 'passed': true, 'durationMs': 16, 'details': 'Append-only transition committed.'},
-    {'id': 'T-08', 'name': 'Stale client revision optimism conflict', 'passed': true, 'durationMs': 15, 'details': 'Version mismatch rejected safely.'},
-    {'id': 'T-09', 'name': 'Active lease lock mutual exclusion', 'passed': true, 'durationMs': 13, 'details': 'Concurrent writer blocked.'},
-    {'id': 'T-10', 'name': 'Overlapping channel schedule collision', 'passed': true, 'durationMs': 21, 'details': 'Channel overlap prevented.'},
-    {'id': 'T-11', 'name': 'Offline queue idempotency deduplication', 'passed': true, 'durationMs': 19, 'details': 'Duplicate retry replayed safely.'},
-    {'id': 'T-12', 'name': 'Transactional outbox retry & recovery', 'passed': true, 'durationMs': 24, 'details': 'Outage backoff recovered cleanly.'},
-    {'id': 'T-13', 'name': 'Mention parsing & notification dispatch', 'passed': true, 'durationMs': 11, 'details': 'Dispatches fanned out to recipients.'},
-    {'id': 'T-14', 'name': 'Correlation trace diagnostics completeness', 'passed': true, 'durationMs': 10, 'details': 'Trace IDs preserved end-to-end.'},
-  ];
 
   @override
   Widget build(BuildContext context) {
@@ -551,11 +530,8 @@ class _V3GovernanceViewState extends State<V3GovernanceView> {
                         .toList(),
                   ),
                   ..._outboxList.map((evt) {
-                    final tone = evt.status == 'PROCESSED'
-                        ? 'lime'
-                        : evt.status == 'FAILED'
-                            ? 'rose'
-                            : 'yellow';
+                    final delivery = OutboxDeliveryState.fromRaw(evt.status);
+                    final tone = delivery.tone;
                     return TableRow(
                       decoration: BoxDecoration(
                         border: Border(bottom: BorderSide(color: p.separator, width: 1)),
@@ -798,16 +774,23 @@ class _V3GovernanceViewState extends State<V3GovernanceView> {
                 runSpacing: 8,
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
-                  if (_report != null)
+                  if (_report != null) ...[
+                    if (_report!['isSimulated'] == true)
+                      V3Chip(
+                        label: 'Local invariant mode',
+                        tone: 'blue',
+                        palette: p,
+                      ),
                     V3Chip(
                       label:
-                          '${_report!['passedCount'] ?? 14}/${_report!['total'] ?? 14} passed',
+                          '${_report!['passedCount'] ?? 16}/${_report!['total'] ?? 16} passed',
                       tone: _report!['allPassed'] == true ? 'lime' : 'rose',
                       palette: p,
                       leadingIcon: Icons.check_circle_outline_rounded,
                     ),
+                  ],
                   V3Button(
-                    label: _runningTests ? 'Running…' : 'Run 14 scenarios',
+                    label: _runningTests ? 'Running…' : 'Run verification suite',
                     icon: Icons.play_arrow_rounded,
                     variant: V3ButtonVariant.primary,
                     palette: p,
@@ -833,7 +816,7 @@ class _V3GovernanceViewState extends State<V3GovernanceView> {
                 Text('Verification suite idle', style: V3Tokens.bodyMedium(p)),
                 const SizedBox(height: 3),
                 Text(
-                  'Trigger "Run 14 scenarios" to validate backend invariants or offline fallbacks.',
+                  'Trigger "Run verification suite" to validate backend invariants or local state-machine assertions.',
                   textAlign: TextAlign.center,
                   style: V3Tokens.bodyRegular(p),
                 ),

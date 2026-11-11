@@ -33,6 +33,15 @@ class ApiService {
 
   bool isConnected = false;
 
+  BackendConnectionState get connectionState {
+    if (syncQueue.isOfflineSimulationEnabled) {
+      return BackendConnectionState.simulatedOffline;
+    }
+    return isConnected
+        ? BackendConnectionState.online
+        : BackendConnectionState.unreachableFallback;
+  }
+
   // Stateful in-memory store used seamlessly when offline or backend unreachable
   List<Campaign>? _offlineCampaigns;
   List<ScheduleEvent>? _offlineCalendar;

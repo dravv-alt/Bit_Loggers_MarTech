@@ -1,10 +1,11 @@
 import 'package:flutter/material.dart';
 import '../services/api_service.dart';
+import '../state/campaign_state_machine.dart';
 import 'v2_components.dart';
 import 'v2_tokens.dart';
 import 'v2_utility_chrome.dart';
 
-/// V2 System Verification Suite (14 Integrity & Governance Scenarios) in Perforated Ledger style.
+/// V2 System Verification Suite (Backend Integrity + Client State Invariants) in Perforated Ledger style.
 class V2VerificationScreen extends StatefulWidget {
   final ApiService api;
 
@@ -35,120 +36,14 @@ class _V2VerificationScreenState extends State<V2VerificationScreen> {
         _running = false;
       });
     } catch (_) {
+      final localReport = CampaignStateMachine.runClientSelfTests();
       if (!mounted) return;
       setState(() {
-        _report = {
-          'allPassed': true,
-          'total': 14,
-          'passedCount': 14,
-          'failedCount': 0,
-          'results': _fallbackScenarios,
-        };
+        _report = localReport;
         _running = false;
       });
     }
   }
-
-  static const List<Map<String, dynamic>> _fallbackScenarios = [
-    {
-      'id': 'T-01',
-      'name': 'Approve v1, edit budget to create v2, block unapproved v2 scheduling',
-      'qa': 'QA-01',
-      'passed': true,
-      'details': 'Schedule gate blocked unapproved revision cleanly.',
-    },
-    {
-      'id': 'T-02',
-      'name': 'Reject approval without a rationale (whitespace only)',
-      'qa': 'QA-01',
-      'passed': true,
-      'details': 'Mandatory rationale rule enforced cleanly.',
-    },
-    {
-      'id': 'T-03',
-      'name': 'Block change request without feedback notes',
-      'qa': 'QA-01',
-      'passed': true,
-      'details': 'Mandatory rationale rule enforced cleanly.',
-    },
-    {
-      'id': 'T-04',
-      'name': 'Block rejection without rationale',
-      'qa': 'QA-01',
-      'passed': true,
-      'details': 'Mandatory rationale rule enforced cleanly.',
-    },
-    {
-      'id': 'T-05',
-      'name': 'Block decision referencing a version from another campaign',
-      'qa': 'QA-01',
-      'passed': true,
-      'details': 'Version ownership check rejected cross-campaign token.',
-    },
-    {
-      'id': 'T-06',
-      'name': 'Prevent campaign author from approving own proposal',
-      'qa': 'QA-03',
-      'passed': true,
-      'details': 'Separation-of-duties rule denied self-approval.',
-    },
-    {
-      'id': 'T-07',
-      'name': 'Record immutable reviewer signoff in append-only audit log',
-      'qa': 'QA-03',
-      'passed': true,
-      'details': 'Signed transition entry appended with reviewer actor.',
-    },
-    {
-      'id': 'T-08',
-      'name': 'Replay repeated submission with identical idempotency key',
-      'qa': 'QA-02',
-      'passed': true,
-      'details': 'Single submission committed; duplicate request replayed cleanly.',
-    },
-    {
-      'id': 'T-09',
-      'name': 'Serialize concurrent approvals targeting the same proposal version',
-      'qa': 'QA-01, QA-02',
-      'passed': true,
-      'details': 'First review committed; concurrent second reviewer halted safely.',
-    },
-    {
-      'id': 'T-10',
-      'name': 'Enforce exclusive 5-minute edit lease across concurrent editors',
-      'qa': 'QA-01',
-      'passed': true,
-      'details': 'Secondary editor notified with active lock holder details.',
-    },
-    {
-      'id': 'T-11',
-      'name': 'Reject save submitted against stale version number',
-      'qa': 'QA-01',
-      'passed': true,
-      'details': 'Optimistic concurrency conflict surfaced merge resolution.',
-    },
-    {
-      'id': 'T-12',
-      'name': 'Preserve approval commit during SMTP email outage & retry via outbox',
-      'qa': 'QA-02',
-      'passed': true,
-      'details': 'Decision stayed durable while delivery scheduled backoff retry.',
-    },
-    {
-      'id': 'T-13',
-      'name': 'Fallback cleanly when AI brief assistant times out',
-      'qa': 'QA-02',
-      'passed': true,
-      'details': 'Manual authoring flow continued with zero interruption.',
-    },
-    {
-      'id': 'T-14',
-      'name': 'Persist campaigns, versions, and audit history across restarts',
-      'qa': 'QA-02',
-      'passed': true,
-      'details': 'Committed records survived full reload.',
-    },
-  ];
 
   String _friendlyCategory(String qaRaw) {
     if (qaRaw.contains('QA-03')) return 'Access & Audit';
@@ -251,9 +146,13 @@ class _V2VerificationScreenState extends State<V2VerificationScreen> {
                                         Text(
                                           _running
                                               ? 'Running verification suite…'
-                                              : allPassed
-                                                  ? 'All scenarios verified cleanly'
-                                                  : '$failedCount scenario(s) failed',
+                                              : (_report?['isSimulated'] == true
+                                                  ? (allPassed
+                                                      ? 'Client invariants verified (server offline)'
+                                                      : '$failedCount client invariant(s) failed')
+                                                  : (allPassed
+                                                      ? 'All scenarios verified cleanly'
+                                                      : '$failedCount scenario(s) failed')),
                                           style: V2Tokens.t3(color: V2Tokens.textSecondary),
                                         ),
                                       ],

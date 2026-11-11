@@ -56,11 +56,21 @@ class _CampaignWizardScreenState extends State<CampaignWizardScreen> {
         _aov = v.kpiProjected.aov;
       }
       _aiSummary = v?.aiSummary;
+      widget.api.acquireLock(c.campaignId).then((res) {
+        if (!mounted) return;
+        if (res['granted'] == false) {
+          final holder = res['holder_name'] ?? 'another editor';
+          _showSnack('Edit lease held by $holder. Save may be blocked until released.', isError: true);
+        }
+      }).catchError((_) {});
     }
   }
 
   @override
   void dispose() {
+    if (widget.existingCampaign != null) {
+      widget.api.releaseLock(widget.existingCampaign!.campaignId);
+    }
     _titleController.removeListener(_onFieldChanged);
     _objectiveController.removeListener(_onFieldChanged);
     _audienceController.removeListener(_onFieldChanged);
@@ -433,7 +443,7 @@ class _CampaignWizardScreenState extends State<CampaignWizardScreen> {
           children: [
             Expanded(
               child: ElevatedButton(
-                onPressed: _submitting ? null : () => _save(false),
+                onPressed: (_submitting || _isGeneratingAi) ? null : () => _save(false),
                 style: ElevatedButton.styleFrom(
                   backgroundColor: AppTheme.tertiarySystemBackground,
                   foregroundColor: AppTheme.label,
@@ -454,7 +464,7 @@ class _CampaignWizardScreenState extends State<CampaignWizardScreen> {
             const SizedBox(width: 12),
             Expanded(
               child: ElevatedButton(
-                onPressed: _submitting ? null : () => _save(true),
+                onPressed: (_submitting || _isGeneratingAi) ? null : () => _save(true),
                 style: ElevatedButton.styleFrom(
                   backgroundColor: AppTheme.accent,
                   foregroundColor: AppTheme.onAccent,
@@ -469,7 +479,9 @@ class _CampaignWizardScreenState extends State<CampaignWizardScreen> {
                         child: CircularProgressIndicator(color: AppTheme.onAccent, strokeWidth: 2),
                       )
                     : Text(
-                        isEditing ? 'Submit Revision' : 'Submit for Review',
+                        _isGeneratingAi
+                            ? 'Drafting with AI…'
+                            : (isEditing ? 'Submit Revision' : 'Submit for Review'),
                         style: TextStyle(
                           fontSize: 13,
                           fontWeight: FontWeight.bold,

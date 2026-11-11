@@ -135,15 +135,17 @@ class _KanbanScreenState extends State<KanbanScreen> {
     int changesCount = 0;
 
     for (final c in _campaigns) {
-      if (c.status == 'Submitted' || c.status == 'InReview') awaitingCount++;
-      if (c.status == 'ChangesRequested') changesCount++;
-      if (c.status == 'Scheduled') dueTodayCount++;
+      final st = CampaignStage.fromRaw(c.status);
+      if (st == CampaignStage.submitted) awaitingCount++;
+      if (st == CampaignStage.changesRequested) changesCount++;
+      if (st == CampaignStage.scheduled) dueTodayCount++;
     }
     if (dueTodayCount == 0 && awaitingCount > 0) dueTodayCount = 1;
 
-    final attentionList = _campaigns.where((c) =>
-        c.status == 'Submitted' || c.status == 'InReview' || c.status == 'ChangesRequested'
-    ).toList();
+    final attentionList = _campaigns.where((c) {
+      final st = CampaignStage.fromRaw(c.status);
+      return st == CampaignStage.submitted || st == CampaignStage.changesRequested;
+    }).toList();
     final displayAttention = attentionList.isNotEmpty ? attentionList : _campaigns.take(3).toList();
     final topSpotlightCamp = displayAttention.isNotEmpty ? displayAttention.first : (_campaigns.isNotEmpty ? _campaigns.first : null);
 
@@ -1735,7 +1737,7 @@ class _KanbanScreenState extends State<KanbanScreen> {
               _buildFilterTab('All', 'All ${_campaigns.length}'),
               _buildFilterTab(
                 'Submitted',
-                'Active ${_campaigns.where((c) => c.status != 'Draft' && c.status != 'Rejected').length}',
+                'Awaiting ${_campaigns.where((c) => CampaignStage.fromRaw(c.status) == CampaignStage.submitted).length}',
               ),
               _buildFilterTab('Draft', 'Drafts $draftCount'),
             ],
@@ -1854,18 +1856,20 @@ class _KanbanScreenState extends State<KanbanScreen> {
     final verText = 'Version ${(curVer?.versionNo ?? 1).toString().padLeft(2, '0')}';
     final kpis = _getResolvedKpis(camp);
 
-    // Status label mapping matching wireframe and test assertions
+    final stage = CampaignStage.fromRaw(camp.status);
     String statusDisplay = 'DRAFT';
-    if (camp.status == 'Submitted' || camp.status == 'InReview') statusDisplay = 'IN REVIEW';
-    if (camp.status == 'Scheduled') statusDisplay = 'SCHEDULED FLIGHT';
-    if (camp.status == 'ChangesRequested') statusDisplay = 'CHANGES';
-    if (camp.status == 'Approved') statusDisplay = 'APPROVED';
+    if (stage == CampaignStage.submitted) statusDisplay = 'IN REVIEW';
+    if (stage == CampaignStage.scheduled) statusDisplay = 'SCHEDULED FLIGHT';
+    if (stage == CampaignStage.changesRequested) statusDisplay = 'CHANGES';
+    if (stage == CampaignStage.approved) statusDisplay = 'APPROVED';
+    if (stage == CampaignStage.rejected) statusDisplay = 'REJECTED';
+    if (stage == CampaignStage.completed) statusDisplay = 'COMPLETED';
 
     // Latest reviewer decision reason if changes requested or rejected
     final latestDecision = camp.decisions.isNotEmpty ? camp.decisions.last : null;
     final hasReviewerReason = latestDecision != null &&
         latestDecision.reason.isNotEmpty &&
-        (camp.status == 'ChangesRequested' || camp.status == 'Rejected');
+        (stage == CampaignStage.changesRequested || stage == CampaignStage.rejected);
 
     return Container(
       decoration: BoxDecoration(
@@ -2102,10 +2106,9 @@ class _KanbanScreenState extends State<KanbanScreen> {
               children: columns.map((col) {
                 final colStatus = col['status'] as String;
                 final colTitle = col['title'] as String;
-                final colCampaigns = campaigns.where((c) {
-                  if (colStatus == 'Submitted') return c.status == 'Submitted' || c.status == 'InReview';
-                  return c.status == colStatus;
-                }).toList();
+                final colCampaigns = campaigns
+                    .where((c) => CampaignStage.fromRaw(c.status).wireValue == colStatus)
+                    .toList();
 
                 return _buildKanbanColumn(
                   title: colTitle,

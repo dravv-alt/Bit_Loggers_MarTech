@@ -85,7 +85,7 @@ class _V3ShellState extends State<V3Shell> {
     ),
     'governance': _SectionMeta(
       'Governance & QA',
-      'Inspect audit transitions, transactional outbox retries, diagnostics, and 14 checks.',
+      'Inspect audit transitions, transactional outbox retries, diagnostics, and verification checks.',
       Icons.verified_user_outlined,
     ),
   };
