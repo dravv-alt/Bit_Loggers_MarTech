@@ -5,6 +5,7 @@ import {
   evaluateLockState,
   isScheduleActive,
   normalizeCampaignStage,
+  runClientStateMachineSelfTests,
 } from './stateMachine';
 import type {
   AnalyticsPayload,
@@ -1193,41 +1194,24 @@ export const workspaceApi = {
       const res = await api.runTests(user);
       if (Array.isArray(res?.results)) return res;
     } catch {
-      // fallback
+      // fallback to live in-browser state-machine verification
     }
-    const scenarios = [
-      'Version isolation prevents post-approval drift',
-      'Client idempotency prevents duplicate submissions',
-      'Optimistic concurrency rejects stale edit versions',
-      'Self-approval block enforced across owners',
-      'Mandatory rejection rationale validated server-side',
-      'Schedule gate blocks unapproved campaign flights',
-      'Overlap exclusion prevents same-channel collisions',
-      'Transactional outbox retries recover on SMTP outage',
-      'Edit lease timeout prevents orphaned locks',
-      'Append-only audit preserves chronological hash order',
-      'CPA circuit breaker halts overspend flights',
-      'AI draft timeout falls back to deterministic template',
-      'Mention threads notify referenced reviewers',
-      'Queue aging boosts stalled high-priority proposals',
-    ];
+    const results = runClientStateMachineSelfTests();
+    const qa1 = results.filter((r) => r.category === 'QA-01');
+    const qa2 = results.filter((r) => r.category === 'QA-02');
+    const qa3 = results.filter((r) => r.category === 'QA-03');
+    const passedCount = results.filter((r) => r.passed).length;
     return {
-      allPassed: true,
-      passedCount: scenarios.length,
-      total: scenarios.length,
+      allPassed: passedCount === results.length,
+      passedCount,
+      total: results.length,
+      isSimulated: true,
       qaSummary: {
-        qa01Consistency: '100% pass (4/4 invariants)',
-        qa02Reliability: '100% pass (5/5 invariants)',
-        qa03Security: '100% pass (5/5 invariants)',
+        qa01Consistency: `${qa1.filter((r) => r.passed).length}/${qa1.length} client invariants`,
+        qa02Reliability: `${qa2.filter((r) => r.passed).length}/${qa2.length} client invariants`,
+        qa03Security: `${qa3.filter((r) => r.passed).length}/${qa3.length} client invariants`,
       },
-      results: scenarios.map((name, i) => ({
-        id: `T-${String(i + 1).padStart(2, '0')}`,
-        category: i < 4 ? 'QA-01' : i < 9 ? 'QA-02' : 'QA-03',
-        name,
-        passed: true,
-        durationMs: 12 + (i % 7) * 5,
-        note: 'Verified offline invariant suite',
-      })),
+      results,
     };
   },
 

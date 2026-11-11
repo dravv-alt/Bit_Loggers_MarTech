@@ -29,7 +29,11 @@ import {
   TableRow,
 } from '@/components/base/table/table';
 import { Tab, TabList, TabPanel, Tabs } from '@/components/base/tabs/tabs';
-import { diagnosticDotColor, normalizeDiagnosticOutcome } from './stateMachine';
+import {
+  diagnosticDotColor,
+  normalizeDiagnosticOutcome,
+  outboxChipColor,
+} from './stateMachine';
 import type {
   AuditEventItem,
   DiagnosticLogItem,
@@ -104,9 +108,11 @@ export function GovernanceView({
       const res = await workspaceApi.runTests(currentUser);
       setReport(res);
       onNotify(
-        'Verification suite completed',
-        `${res.passedCount}/${res.total} governance invariants passed.`,
-        res.allPassed ? 'success' : 'error',
+        res.isSimulated ? 'Local invariant checks completed' : 'Verification suite completed',
+        res.isSimulated
+          ? `${res.passedCount}/${res.total} browser state-machine checks passed (backend offline).`
+          : `${res.passedCount}/${res.total} governance invariants passed.`,
+        res.allPassed ? (res.isSimulated ? 'information' : 'success') : 'error',
       );
     } finally {
       setRunningTests(false);
@@ -257,16 +263,7 @@ export function GovernanceView({
                     <TableCell className="font-mono text-text-secondary">{evt.event_id}</TableCell>
                     <TableCell className="text-text-primary">{evt.event_type}</TableCell>
                     <TableCell>
-                      <Chip
-                        variant="bold"
-                        color={
-                          evt.status === 'PROCESSED'
-                            ? 'lime'
-                            : evt.status === 'FAILED'
-                              ? 'rose'
-                              : 'yellow'
-                        }
-                      >
+                      <Chip variant="bold" color={outboxChipColor(evt.status)}>
                         {evt.status}
                       </Chip>
                     </TableCell>
@@ -358,6 +355,11 @@ export function GovernanceView({
 
             <div className="flex items-center gap-3">
               {runningTests && <AgentThinking variant="wave" label="Running scenarios" showTimer />}
+              {report?.isSimulated && (
+                <Chip variant="caption" color="blue">
+                  Local invariant mode
+                </Chip>
+              )}
               <Button
                 variant="primary"
                 size="medium"
@@ -365,7 +367,7 @@ export function GovernanceView({
                 onClick={handleRunTests}
                 disabled={runningTests}
               >
-                {runningTests ? 'Running…' : 'Run 14 scenarios'}
+                {runningTests ? 'Running…' : 'Run verification suite'}
               </Button>
             </div>
           </div>
@@ -400,7 +402,7 @@ export function GovernanceView({
               <RiShieldCheckLine className="size-8 text-foreground-icon-tertiary" aria-hidden />
               <p className="text-body-medium text-text-primary">Verification suite idle</p>
               <p className="text-body-regular text-text-secondary">
-                Trigger “Run 14 scenarios” to validate backend invariants or offline fallbacks.
+                Trigger “Run verification suite” to validate backend invariants or local state-machine assertions.
               </p>
             </div>
           )}

@@ -68,7 +68,7 @@ const SECTION_META: Record<SectionKey, { title: string; subtitle: string; icon: 
   },
   governance: {
     title: 'Governance & QA',
-    subtitle: 'Inspect audit transitions, transactional outbox retries, diagnostics, and 14 checks.',
+    subtitle: 'Inspect audit transitions, transactional outbox retries, diagnostics, and verification checks.',
     icon: RiShieldCheckLine,
   },
 };

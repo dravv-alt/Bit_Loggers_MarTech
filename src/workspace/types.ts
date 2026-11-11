@@ -177,6 +177,7 @@ export interface TestReport {
   allPassed: boolean;
   passedCount: number;
   total: number;
+  isSimulated?: boolean;
   qaSummary: {
     qa01Consistency: string;
     qa02Reliability: string;
