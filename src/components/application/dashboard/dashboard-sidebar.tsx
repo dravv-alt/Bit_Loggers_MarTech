@@ -235,6 +235,7 @@ export function DashboardSidebar({
   teamSubtitle,
   onOpenOverview,
   onSupportClick,
+  onSettingsClick,
 }: {
   /** Rendered inside the mobile drawer: always expanded, close button instead of collapse. */
   mobile?: boolean;
@@ -265,6 +266,7 @@ export function DashboardSidebar({
   teamSubtitle?: string;
   onOpenOverview?: () => void;
   onSupportClick?: () => void;
+  onSettingsClick?: () => void;
 } = {}) {
   const localize = useTemplateCopy();
   const [collapsedState, setCollapsed] = useState(false);
@@ -581,7 +583,14 @@ export function DashboardSidebar({
               icon={RiSettings4Line}
               label="Settings"
               collapsed={collapsed}
-              onClick={() => setSettingsOpen(true)}
+              onClick={() => {
+                if (onSettingsClick) {
+                  onSettingsClick();
+                } else {
+                  setSettingsOpen(true);
+                }
+                if (mobile) onClose?.();
+              }}
             />
           )}
         </nav>

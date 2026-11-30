@@ -3,11 +3,16 @@ import {
   RiAddFill,
   RiBarChartBoxLine,
   RiCalendarLine,
+  RiComputerLine,
   RiDashboardLine,
+  RiHome4Line,
   RiKanbanView2,
   RiMenuLine,
   RiNotification3Line,
+  RiSettings4Line,
   RiShieldCheckLine,
+  RiSmartphoneLine,
+  RiWifiOffLine,
 } from '@remixicon/react';
 import { NotificationBell } from '@/components/application/app-shell/notification-bell';
 import {
@@ -25,18 +30,33 @@ import {
   type NotificationStatus,
 } from '@/components/base/notification/notification';
 import { DirectionProvider } from '@/components/foundations/direction/direction';
+import { cx } from '@/utils/cx';
 import { AnalyticsView } from './AnalyticsView';
-import { CalendarView } from './CalendarView';
+import { CalendarView, type CalendarFocusRequest } from './CalendarView';
 import { CampaignDetailDrawer } from './CampaignDetailDrawer';
 import { GovernanceView } from './GovernanceView';
 import { NotificationsView, toBoardUINotification } from './NotificationsView';
+import { OverviewView } from './OverviewView';
 import { PipelineView } from './PipelineView';
 import { ProposalStudioModal } from './ProposalStudioModal';
 import { canCreateCampaign } from './stateMachine';
-import type { Campaign, WorkspaceNotification, WorkspaceUser } from './types';
+import type {
+  Campaign,
+  ScheduleEvent,
+  WorkspaceNotification,
+  WorkspacePreferences,
+  WorkspaceUser,
+} from './types';
+import { WorkspaceSettingsModal } from './WorkspaceSettingsModal';
 import { workspaceApi } from './workspaceApi';
 
-type SectionKey = 'pipeline' | 'calendar' | 'analytics' | 'notifications' | 'governance';
+type SectionKey =
+  | 'overview'
+  | 'pipeline'
+  | 'calendar'
+  | 'analytics'
+  | 'notifications'
+  | 'governance';
 
 interface ToastBanner {
   id: string;
@@ -45,7 +65,15 @@ interface ToastBanner {
   status: NotificationStatus;
 }
 
-const SECTION_META: Record<SectionKey, { title: string; subtitle: string; icon: typeof RiKanbanView2 }> = {
+const SECTION_META: Record<
+  SectionKey,
+  { title: string; subtitle: string; icon: typeof RiKanbanView2 }
+> = {
+  overview: {
+    title: 'Overview',
+    subtitle: 'Executive command hub across review priorities, budget pacing, and channel flights.',
+    icon: RiHome4Line,
+  },
   pipeline: {
     title: 'Pipeline',
     subtitle: 'Track versioned briefs across authoring, compliance review, and live flights.',
@@ -58,7 +86,7 @@ const SECTION_META: Record<SectionKey, { title: string; subtitle: string; icon: 
   },
   analytics: {
     title: 'Analytics',
-    subtitle: 'Monitor projected vs actual ROI, conversion, and CPA performance across channels.',
+    subtitle: 'Monitor projected vs actual ROI, conversion, and live CPA spend guardrails.',
     icon: RiBarChartBoxLine,
   },
   notifications: {
@@ -68,14 +96,31 @@ const SECTION_META: Record<SectionKey, { title: string; subtitle: string; icon: 
   },
   governance: {
     title: 'Governance & QA',
-    subtitle: 'Inspect audit transitions, transactional outbox retries, diagnostics, and verification checks.',
+    subtitle: 'Inspect audit transitions, offline sync replay, outbox retries, diagnostics, and tests.',
     icon: RiShieldCheckLine,
   },
 };
 
 export function CampaignWorkspaceApp({ onOpenOverview }: { onOpenOverview: () => void }) {
   const [navOpen, setNavOpen] = useState(false);
-  const [activeSection, setActiveSection] = useState<SectionKey>('pipeline');
+  const [activeSection, setActiveSection] = useState<SectionKey>(() => {
+    if (typeof window === 'undefined') return 'overview';
+    const sec = new URLSearchParams(window.location.search).get('section');
+    if (
+      sec === 'overview' ||
+      sec === 'pipeline' ||
+      sec === 'calendar' ||
+      sec === 'analytics' ||
+      sec === 'notifications' ||
+      sec === 'governance'
+    ) {
+      return sec;
+    }
+    return 'overview';
+  });
+  const [governanceTab, setGovernanceTab] = useState<
+    'audit' | 'outbox' | 'sync' | 'diagnostics' | 'tests'
+  >('audit');
 
   const [users, setUsers] = useState<WorkspaceUser[]>([]);
   const [currentUser, setCurrentUser] = useState<WorkspaceUser>({
@@ -85,14 +130,31 @@ export function CampaignWorkspaceApp({ onOpenOverview }: { onOpenOverview: () =>
     role: 'marketer',
   });
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
+  const [scheduleEvents, setScheduleEvents] = useState<ScheduleEvent[]>([]);
   const [notifications, setNotifications] = useState<WorkspaceNotification[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
+  const [simFlags, setSimFlags] = useState(() => workspaceApi.getSimulationFlags());
+  const [prefs, setPrefs] = useState<WorkspacePreferences>(() => workspaceApi.getPreferences());
 
-  const [inspectId, setInspectId] = useState<string | null>(null);
-  const [inspectTab, setInspectTab] = useState('overview');
+  const [inspectId, setInspectId] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    return new URLSearchParams(window.location.search).get('campaign');
+  });
+  const [inspectTab, setInspectTab] = useState(() => {
+    if (typeof window === 'undefined') return 'overview';
+    return new URLSearchParams(window.location.search).get('tab') || 'overview';
+  });
   const [studioOpen, setStudioOpen] = useState(false);
   const [editingCampaign, setEditingCampaign] = useState<Campaign | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [mobilePreviewFrame, setMobilePreviewFrame] = useState(false);
+  const [calendarFocus, setCalendarFocus] = useState<CalendarFocusRequest | null>(null);
   const [toasts, setToasts] = useState<ToastBanner[]>([]);
+
+  const handleOpenInCalendar = useCallback((req: CalendarFocusRequest) => {
+    setCalendarFocus(req);
+    setActiveSection('calendar');
+  }, []);
 
   const pushToast = useCallback(
     (title: string, description: string, status: NotificationStatus = 'information') => {
@@ -104,15 +166,18 @@ export function CampaignWorkspaceApp({ onOpenOverview }: { onOpenOverview: () =>
 
   const loadWorkspace = useCallback(
     async (user: WorkspaceUser = currentUser) => {
-      const [userList, campList, notifRes] = await Promise.all([
+      const [userList, campList, calList, notifRes] = await Promise.all([
         workspaceApi.getUsers(),
         workspaceApi.getCampaigns(user),
+        workspaceApi.getCalendar(user),
         workspaceApi.getNotifications(user),
       ]);
       setUsers(userList);
       setCampaigns(campList);
+      setScheduleEvents(calList);
       setNotifications(notifRes.notifications);
       setUnreadCount(notifRes.unreadCount);
+      setSimFlags(workspaceApi.getSimulationFlags());
     },
     [currentUser],
   );
@@ -120,6 +185,44 @@ export function CampaignWorkspaceApp({ onOpenOverview }: { onOpenOverview: () =>
   useEffect(() => {
     loadWorkspace(currentUser);
   }, [currentUser.id]);
+
+  // Global Escape handler for stacked overlays (parity with Flutter v3 V3Shell)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (settingsOpen) setSettingsOpen(false);
+      else if (studioOpen) {
+        setStudioOpen(false);
+        setEditingCampaign(null);
+      } else if (inspectId) setInspectId(null);
+      else if (navOpen) setNavOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [inspectId, navOpen, settingsOpen, studioOpen]);
+
+  // Apply Editorial Preset accent overrides cleanly without breaking dark mode
+  const accentStyle = useMemo(() => {
+    if (prefs.themePreset === 'neoplastic') {
+      return {
+        '--color-accent-500': '#d97706',
+        '--color-accent-600': '#b45309',
+      } as React.CSSProperties;
+    }
+    if (prefs.themePreset === 'chiaroscuro') {
+      return {
+        '--color-accent-500': '#334155',
+        '--color-accent-600': '#1e293b',
+      } as React.CSSProperties;
+    }
+    if (prefs.themePreset === 'gesso') {
+      return {
+        '--color-accent-500': '#2563eb',
+        '--color-accent-600': '#1d4ed8',
+      } as React.CSSProperties;
+    }
+    return undefined;
+  }, [prefs.themePreset]);
 
   const handleSelectUser = (userId: string) => {
     const match = users.find((u) => u.id === userId);
@@ -153,6 +256,58 @@ export function CampaignWorkspaceApp({ onOpenOverview }: { onOpenOverview: () =>
     }
   };
 
+  const handleDuplicateCampaign = async (source: Campaign) => {
+    const ver = source.current_version;
+    try {
+      const created = await workspaceApi.createCampaign(
+        {
+          title: `${source.title} (Copy)`,
+          channel: ver?.channel || source.channel || 'Social',
+          budget: Number(ver?.budget ?? source.budget ?? 18000),
+          objective: ver?.objective || source.objective || 'Incremental channel expansion',
+          target_audience:
+            ver?.target_audience || source.target_audience || 'Lookalike high-intent audience',
+          kpi_projected: ver?.kpi_projected || {
+            conversionRate: 4.2,
+            ctr: 4.8,
+            roi: 4.6,
+            cpa: 22,
+            aov: 135,
+          },
+          ai_summary: ver?.ai_summary,
+        },
+        currentUser,
+      );
+      await loadWorkspace(currentUser);
+      pushToast('Draft duplicated', `Created "${created.title}" in Drafts.`, 'success');
+    } catch (err: unknown) {
+      pushToast('Duplicate blocked', (err as Error).message, 'error');
+    }
+  };
+
+  const handleBatchSubmitCampaigns = async (campaignIds: string[]) => {
+    let submitted = 0;
+    let firstError: string | null = null;
+    for (const cid of campaignIds) {
+      try {
+        await workspaceApi.submitCampaign(cid, currentUser);
+        submitted++;
+      } catch (err: unknown) {
+        if (!firstError) firstError = (err as Error).message;
+      }
+    }
+    await loadWorkspace(currentUser);
+    if (submitted > 0) {
+      pushToast(
+        `Submitted ${submitted} brief${submitted === 1 ? '' : 's'}`,
+        firstError ? `Some selections were skipped: ${firstError}` : 'Selected proposals moved to Awaiting review.',
+        firstError ? 'information' : 'success',
+      );
+    } else if (firstError) {
+      pushToast('Batch submission blocked', firstError, 'error');
+    }
+  };
+
   const userOptions: DashboardUserOption[] = useMemo(
     () =>
       users.map((u, idx) => ({
@@ -167,6 +322,11 @@ export function CampaignWorkspaceApp({ onOpenOverview }: { onOpenOverview: () =>
 
   const navItems: DashboardNavItem[] = useMemo(
     () => [
+      {
+        key: 'overview',
+        label: 'Overview',
+        icon: RiHome4Line,
+      },
       {
         key: 'pipeline',
         label: 'Pipeline',
@@ -193,9 +353,10 @@ export function CampaignWorkspaceApp({ onOpenOverview }: { onOpenOverview: () =>
         key: 'governance',
         label: 'Governance & QA',
         icon: RiShieldCheckLine,
+        badge: simFlags.pendingSyncCount > 0 ? simFlags.pendingSyncCount : undefined,
       },
     ],
-    [campaigns.length, unreadCount],
+    [campaigns.length, simFlags.pendingSyncCount, unreadCount],
   );
 
   const mappedNotifs = useMemo(
@@ -207,7 +368,10 @@ export function CampaignWorkspaceApp({ onOpenOverview }: { onOpenOverview: () =>
 
   return (
     <DirectionProvider locale="en-US">
-      <div className="relative flex h-dvh w-full gap-4 overflow-hidden bg-background-full p-3 text-text-primary">
+      <div
+        style={accentStyle}
+        className="relative flex h-dvh w-full gap-4 overflow-hidden bg-background-full p-3 text-text-primary"
+      >
         {/* Desktop Floating BoardUI Sidebar */}
         <DashboardSidebar
           items={navItems}
@@ -221,7 +385,11 @@ export function CampaignWorkspaceApp({ onOpenOverview }: { onOpenOverview: () =>
           teamName="CampaignGrid v3"
           teamSubtitle={`${currentUser.role} · BoardUI`}
           onOpenOverview={onOpenOverview}
-          onSupportClick={() => setActiveSection('governance')}
+          onSupportClick={() => {
+            setGovernanceTab('tests');
+            setActiveSection('governance');
+          }}
+          onSettingsClick={() => setSettingsOpen(true)}
           className="hidden lg:flex"
         />
 
@@ -249,16 +417,27 @@ export function CampaignWorkspaceApp({ onOpenOverview }: { onOpenOverview: () =>
                 teamName="CampaignGrid v3"
                 teamSubtitle={`${currentUser.role} · BoardUI`}
                 onOpenOverview={onOpenOverview}
-                onSupportClick={() => setActiveSection('governance')}
+                onSupportClick={() => {
+                  setGovernanceTab('tests');
+                  setActiveSection('governance');
+                }}
+                onSettingsClick={() => setSettingsOpen(true)}
                 className="flex"
               />
             </div>
           </div>
         )}
 
-        {/* Main BoardUI 1300px Canvas */}
+        {/* Main BoardUI 1300px Canvas (or 430px Mobile Preview Frame) */}
         <main className="relative flex min-h-0 min-w-0 flex-1 justify-center overflow-x-hidden overflow-y-auto bg-background-full px-1 sm:px-2 sm:pt-3">
-          <div className="flex w-full max-w-[1300px] flex-col gap-5 pb-10">
+          <div
+            className={cx(
+              'flex w-full flex-col gap-5 pb-10 transition-[max-width]',
+              mobilePreviewFrame
+                ? 'mx-auto max-w-[430px] rounded-3xl border border-border-button-default bg-background-full p-4 shadow-waitlist'
+                : 'max-w-[1300px]',
+            )}
+          >
             {/* Header Breadcrumb & Toolbar */}
             <header className="flex w-full flex-col gap-2">
               <Breadcrumb>
@@ -293,10 +472,49 @@ export function CampaignWorkspaceApp({ onOpenOverview }: { onOpenOverview: () =>
                   </div>
                 </div>
 
-                <div className="flex shrink-0 items-center gap-2.5">
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  {(simFlags.isOfflineSimulated || simFlags.pendingSyncCount > 0) && (
+                    <Button
+                      variant="secondary"
+                      size="small"
+                      leadingIcon={RiWifiOffLine}
+                      onClick={() => {
+                        setGovernanceTab('sync');
+                        setActiveSection('governance');
+                      }}
+                    >
+                      {simFlags.isOfflineSimulated
+                        ? `Offline · ${simFlags.pendingSyncCount} queued`
+                        : `Sync ${simFlags.pendingSyncCount} queued`}
+                    </Button>
+                  )}
+
+                  <Button
+                    variant="ghost"
+                    size="small"
+                    leadingIcon={mobilePreviewFrame ? RiComputerLine : RiSmartphoneLine}
+                    onClick={() => setMobilePreviewFrame((v) => !v)}
+                    aria-label="Toggle mobile viewport preview"
+                  >
+                    <span className="hidden xl:inline">
+                      {mobilePreviewFrame ? 'Desktop view' : 'Mobile frame'}
+                    </span>
+                  </Button>
+
+                  <Button
+                    variant="ghost"
+                    size="small"
+                    leadingIcon={RiSettings4Line}
+                    onClick={() => setSettingsOpen(true)}
+                    aria-label="Open workspace settings"
+                  >
+                    <span className="hidden sm:inline">Settings</span>
+                  </Button>
+
                   <Button variant="ghost" size="small" onClick={onOpenOverview}>
                     Showcase
                   </Button>
+
                   <NotificationBell
                     notifications={mappedNotifs}
                     onMarkAllRead={handleMarkAllRead}
@@ -309,6 +527,7 @@ export function CampaignWorkspaceApp({ onOpenOverview }: { onOpenOverview: () =>
                       }
                     }}
                   />
+
                   {canCreateCampaign(currentUser) && (
                     <Button
                       variant="primary"
@@ -327,6 +546,24 @@ export function CampaignWorkspaceApp({ onOpenOverview }: { onOpenOverview: () =>
             </header>
 
             {/* Active Workspace View */}
+            {activeSection === 'overview' && (
+              <OverviewView
+                campaigns={campaigns}
+                scheduleEvents={scheduleEvents}
+                currentUser={currentUser}
+                onNavigateSection={(sec) => setActiveSection(sec)}
+                onOpenCalendar={handleOpenInCalendar}
+                onInspectCampaign={(cid, tab = 'overview') => {
+                  setInspectTab(tab);
+                  setInspectId(cid);
+                }}
+                onNewBrief={() => {
+                  setEditingCampaign(null);
+                  setStudioOpen(true);
+                }}
+              />
+            )}
+
             {activeSection === 'pipeline' && (
               <PipelineView
                 campaigns={campaigns}
@@ -341,23 +578,47 @@ export function CampaignWorkspaceApp({ onOpenOverview }: { onOpenOverview: () =>
                 }}
                 onSubmitCampaign={handleSubmitCampaign}
                 onOpenSchedule={(cid) => {
-                  setInspectTab('schedule');
-                  setInspectId(cid);
+                  const target = campaigns.find((c) => c.campaign_id === cid);
+                  const existingFlight = scheduleEvents.find((ev) => ev.campaign_id === cid);
+                  handleOpenInCalendar({
+                    campaignId: cid,
+                    targetDate: existingFlight?.starts_at,
+                    openScheduleModal: target?.status !== 'Scheduled',
+                  });
                 }}
+                onDuplicateCampaign={handleDuplicateCampaign}
+                onBatchSubmitCampaigns={handleBatchSubmitCampaigns}
+                onNotify={pushToast}
               />
             )}
 
             {activeSection === 'calendar' && (
               <CalendarView
                 currentUser={currentUser}
+                campaigns={campaigns}
+                focusRequest={calendarFocus}
+                onConsumeFocus={() => setCalendarFocus(null)}
+                onInspectCampaign={(cid, tab = 'overview') => {
+                  setInspectTab(tab);
+                  setInspectId(cid);
+                }}
+                onRefreshWorkspace={() => loadWorkspace(currentUser)}
+                onNotify={pushToast}
+              />
+            )}
+
+            {activeSection === 'analytics' && (
+              <AnalyticsView
+                currentUser={currentUser}
+                campaigns={campaigns}
                 onInspectCampaign={(cid) => {
                   setInspectTab('overview');
                   setInspectId(cid);
                 }}
+                onAuditRecorded={() => loadWorkspace(currentUser)}
+                onNotify={pushToast}
               />
             )}
-
-            {activeSection === 'analytics' && <AnalyticsView currentUser={currentUser} />}
 
             {activeSection === 'notifications' && (
               <NotificationsView
@@ -376,17 +637,19 @@ export function CampaignWorkspaceApp({ onOpenOverview }: { onOpenOverview: () =>
             {activeSection === 'governance' && (
               <GovernanceView
                 currentUser={currentUser}
+                initialTab={governanceTab}
                 onInspectCampaign={(cid) => {
                   setInspectTab('overview');
                   setInspectId(cid);
                 }}
+                onWorkspaceChanged={() => loadWorkspace(currentUser)}
                 onNotify={pushToast}
               />
             )}
           </div>
         </main>
 
-        {/* Detail Drawer + Proposal Authoring Studio */}
+        {/* Detail Drawer + Proposal Authoring Studio + Settings */}
         <CampaignDetailDrawer
           campaignId={inspectId}
           initialTab={inspectTab}
@@ -396,6 +659,7 @@ export function CampaignWorkspaceApp({ onOpenOverview }: { onOpenOverview: () =>
             setEditingCampaign(camp);
             setStudioOpen(true);
           }}
+          onOpenCalendar={handleOpenInCalendar}
           onMutated={() => loadWorkspace(currentUser)}
           onNotify={pushToast}
         />
@@ -412,7 +676,21 @@ export function CampaignWorkspaceApp({ onOpenOverview }: { onOpenOverview: () =>
           onNotify={pushToast}
         />
 
-        {/* Real-Time Viewport Toast Notifications (Genuine BoardUI Notification Stack) */}
+        <WorkspaceSettingsModal
+          isOpen={settingsOpen}
+          currentUser={currentUser}
+          users={users}
+          onSelectUser={handleSelectUser}
+          onClose={() => {
+            setSettingsOpen(false);
+            setSimFlags(workspaceApi.getSimulationFlags());
+          }}
+          onWorkspaceReset={() => loadWorkspace(currentUser)}
+          onPreferencesChange={setPrefs}
+          onNotify={pushToast}
+        />
+
+        {/* Real-Time Viewport Toast Notifications */}
         <NotificationViewport position="bottom-end">
           {toasts.map((t) => (
             <Notification
