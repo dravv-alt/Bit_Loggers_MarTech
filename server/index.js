@@ -189,6 +189,22 @@ export async function createApp() {
   app.post('/api/campaigns/:id/schedule', handleSchedule);
   app.post('/campaigns/:id/schedule', handleSchedule);
 
+  const handleUnschedule = async (req, res) => {
+    try {
+      const result = await workflow.unscheduleCampaign(req.params.id, req.user, {
+        correlationId: req.correlationId
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(err.status || 500).json({
+        error: { code: err.code || 'UNSCHEDULE_FAILED', message: err.message, correlation_id: req.correlationId }
+      });
+    }
+  };
+
+  app.delete('/api/campaigns/:id/schedule', handleUnschedule);
+  app.delete('/campaigns/:id/schedule', handleUnschedule);
+
   // --- Decision & Version History ---
   const handleDecisionsGet = async (req, res) => {
     const decisionsRes = await db.query(

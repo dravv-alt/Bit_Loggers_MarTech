@@ -137,6 +137,26 @@ export const CAMPAIGN_TRANSITIONS = Object.freeze({
     requiresApprovedCurrentVersion: true,
     description: 'Lock an approved current version onto a non-overlapping channel flight window.',
   },
+  UNSCHEDULE_FLIGHT: {
+    event: 'UNSCHEDULE_FLIGHT',
+    label: 'Unschedule flight',
+    from: ['Scheduled'],
+    to: 'Approved',
+    allowedRoles: ['marketer', 'admin'],
+    requiresOwnerUnlessAdmin: true,
+    forbidsOwner: false,
+    description: 'Release booked flight window and return campaign to Approved stage.',
+  },
+  COMPLETE_CAMPAIGN: {
+    event: 'COMPLETE_CAMPAIGN',
+    label: 'Complete campaign',
+    from: ['Scheduled'],
+    to: 'Completed',
+    allowedRoles: ['marketer', 'admin'],
+    requiresOwnerUnlessAdmin: false,
+    forbidsOwner: false,
+    description: 'Mark flight as completed and permanently archive; immutable.',
+  },
 });
 
 export const EDIT_LEASE_MACHINE = Object.freeze({

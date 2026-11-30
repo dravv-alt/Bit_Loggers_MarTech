@@ -102,6 +102,40 @@ check('Schedule capability requires Approved/Scheduled and owner/admin', () => {
   assert.equal(reviewerCaps.can_schedule, false);
 });
 
+check('Unschedule transition moves Scheduled -> Approved and requires owner/admin', () => {
+  const schedCamp = { campaign_id: 'c5b', owner_id: marketer.id, status: 'Scheduled' };
+  const nextStage = assertCampaignTransition('Scheduled', 'UNSCHEDULE_FLIGHT', marketer, schedCamp);
+  assert.equal(nextStage, 'Approved');
+
+  // Non-owner marketer cannot unschedule
+  assert.throws(
+    () => assertCampaignTransition('Scheduled', 'UNSCHEDULE_FLIGHT', otherMarketer, schedCamp),
+    (e) => e.code === 'FORBIDDEN' && e.status === 403,
+  );
+
+  // Admin can unschedule
+  const adminNext = assertCampaignTransition('Scheduled', 'UNSCHEDULE_FLIGHT', adminOwner, schedCamp);
+  assert.equal(adminNext, 'Approved');
+
+  // Cannot unschedule Draft or Submitted
+  assert.throws(
+    () => assertCampaignTransition('Draft', 'UNSCHEDULE_FLIGHT', marketer, { campaign_id: 'c5c', owner_id: marketer.id, status: 'Draft' }),
+    (e) => e.code === 'INVALID_TRANSITION' && e.status === 409,
+  );
+});
+
+check('Complete campaign transition moves Scheduled -> Completed and seals lifecycle', () => {
+  const schedCamp = { campaign_id: 'c5d', owner_id: marketer.id, status: 'Scheduled' };
+  const nextStage = assertCampaignTransition('Scheduled', 'COMPLETE_CAMPAIGN', marketer, schedCamp);
+  assert.equal(nextStage, 'Completed');
+
+  // Cannot complete Draft or Approved directly
+  assert.throws(
+    () => assertCampaignTransition('Approved', 'COMPLETE_CAMPAIGN', marketer, { campaign_id: 'c5e', owner_id: marketer.id, status: 'Approved' }),
+    (e) => e.code === 'INVALID_TRANSITION' && e.status === 409,
+  );
+});
+
 check('Completed campaigns are terminal for revisions', () => {
   const camp = { campaign_id: 'c6', owner_id: marketer.id, status: 'Completed' };
   assert.throws(

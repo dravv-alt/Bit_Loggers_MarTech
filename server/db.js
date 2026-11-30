@@ -55,7 +55,7 @@ export async function initDatabase(maxRetries = 6, retryDelay = 2500) {
       client = await pool.connect();
       break;
     } catch (err) {
-      if (err.code === 'ECONNREFUSED' && attempt < maxRetries) {
+      if ((err.code === 'ECONNREFUSED' || err.code === 'EACCES') && attempt < maxRetries) {
         console.warn(`[DATABASE] Connection to TimescaleDB (attempt ${attempt}/${maxRetries}) refused. Retrying in ${retryDelay / 1000}s... (Ensure Docker Desktop container bitloggers-timescaledb is started)`);
         await new Promise(r => setTimeout(r, retryDelay));
       } else {

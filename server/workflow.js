@@ -870,7 +870,13 @@ export class WorkflowService {
       const scheduleId = this.generateId('sched');
       const now = new Date().toISOString();
 
-      // 4. Insert Schedule Record
+      // 4. Supersede any previous active flight for this campaign so rescheduling never duplicates flights
+      await client.query(
+        `UPDATE schedules SET status = 'CANCELLED' WHERE campaign_id = $1 AND status = 'ACTIVE'`,
+        [campaignId]
+      );
+
+      // 5. Insert Schedule Record
       await client.query(
         `INSERT INTO schedules 
          (schedule_id, campaign_id, version_id, decision_id, channel, starts_at, ends_at, status, created_by, created_at)
@@ -944,6 +950,111 @@ export class WorkflowService {
         status: 'ACTIVE',
         created_at: now
       };
+    });
+  }
+
+  async unscheduleCampaign(campaignId, user, { correlationId = null } = {}) {
+    const campaign = await this.getCampaign(campaignId);
+    if (!campaign) {
+      const err = new Error('Campaign does not exist.');
+      err.code = 'CAMPAIGN_NOT_FOUND';
+      err.status = 404;
+      throw err;
+    }
+
+    assertCampaignTransition(campaign.status, 'UNSCHEDULE_FLIGHT', user, campaign);
+
+    const now = new Date().toISOString();
+    return await this.db.withTransaction(async (client) => {
+      const cancelRes = await client.query(
+        `UPDATE schedules SET status = 'CANCELLED' WHERE campaign_id = $1 AND status = 'ACTIVE'`,
+        [campaignId]
+      );
+
+      await client.query(
+        `UPDATE campaigns SET status = 'Approved', updated_at = $1 WHERE campaign_id = $2`,
+        [now, campaignId]
+      );
+
+      await client.query(
+        `INSERT INTO audit_events 
+         (event_id, created_at, campaign_id, version_id, actor_id, actor_name, event_type, summary, details)
+         VALUES ($1, $2, $3, $4, $5, $6, 'CAMPAIGN_UNSCHEDULED', $7, $8)`,
+        [
+          this.generateId('evt'),
+          now,
+          campaignId,
+          campaign.current_version_id,
+          user.id,
+          user.name,
+          `Released scheduled flight window for "${campaign.title}"; brief returned to Approved.`,
+          JSON.stringify({ released_count: cancelRes.rowCount || 0 })
+        ]
+      );
+
+      if (correlationId) {
+        await this.diagnostics.log({
+          correlationId,
+          campaignId,
+          versionId: campaign.current_version_id,
+          eventType: DIAGNOSTIC_EVENTS.CAMPAIGN_SCHEDULED,
+          actorId: user.id,
+          outcome: 'INFO',
+          message: `Campaign "${campaign.title}" unscheduled back to Approved.`
+        });
+      }
+
+      return { campaign_id: campaignId, status: 'Approved', released: cancelRes.rowCount || 0 };
+    });
+  }
+
+  async completeCampaign(campaignId, user, { correlationId = null } = {}) {
+    const campaign = await this.getCampaign(campaignId);
+    if (!campaign) {
+      const err = new Error('Campaign does not exist.');
+      err.code = 'CAMPAIGN_NOT_FOUND';
+      err.status = 404;
+      throw err;
+    }
+
+    assertCampaignTransition(campaign.status, 'COMPLETE_CAMPAIGN', user, campaign);
+
+    const now = new Date().toISOString();
+    return await this.db.withTransaction(async (client) => {
+      await client.query(
+        `UPDATE campaigns SET status = 'Completed', updated_at = $1 WHERE campaign_id = $2`,
+        [now, campaignId]
+      );
+
+      await client.query(
+        `INSERT INTO audit_events 
+         (event_id, created_at, campaign_id, version_id, actor_id, actor_name, event_type, summary, details)
+         VALUES ($1, $2, $3, $4, $5, $6, 'CAMPAIGN_COMPLETED', $7, $8)`,
+        [
+          this.generateId('evt'),
+          now,
+          campaignId,
+          campaign.current_version_id,
+          user.id,
+          user.name,
+          `Campaign "${campaign.title}" marked Completed; flight archived.`,
+          JSON.stringify({})
+        ]
+      );
+
+      if (correlationId) {
+        await this.diagnostics.log({
+          correlationId,
+          campaignId,
+          versionId: campaign.current_version_id,
+          eventType: DIAGNOSTIC_EVENTS.CAMPAIGN_UPDATED,
+          actorId: user.id,
+          outcome: 'SUCCESS',
+          message: `Campaign "${campaign.title}" completed and archived.`
+        });
+      }
+
+      return { campaign_id: campaignId, status: 'Completed' };
     });
   }
 
