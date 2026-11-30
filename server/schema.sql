@@ -8,13 +8,98 @@
 CREATE EXTENSION IF NOT EXISTS timescaledb CASCADE;
 
 -- --------------------------------------------------------------------
--- 1. USERS & RBAC (FR-01)
+-- 0. ORGANIZATIONS, TEAMS & MULTI-TENANCY (Prod Foundation)
+-- --------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS organizations (
+  org_id VARCHAR(64) PRIMARY KEY,
+  name VARCHAR(160) NOT NULL,
+  slug VARCHAR(96) UNIQUE NOT NULL,
+  industry VARCHAR(64) DEFAULT 'General',
+  default_currency VARCHAR(8) NOT NULL DEFAULT 'USD',
+  spend_ceiling_usd NUMERIC(14, 2) NOT NULL DEFAULT 50000.00,
+  approval_policy JSONB NOT NULL DEFAULT '{"require_dual_signoff_above": 50000, "enforce_separation_of_duties": true}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- --------------------------------------------------------------------
+-- 1. USERS, AUTH CREDENTIALS & RBAC (FR-01 + Auth)
 -- --------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS users (
   user_id VARCHAR(64) PRIMARY KEY,
   name VARCHAR(128) NOT NULL,
   email VARCHAR(255) UNIQUE NOT NULL,
-  role VARCHAR(32) NOT NULL CHECK (role IN ('marketer', 'reviewer', 'admin')),
+  role VARCHAR(32) NOT NULL CHECK (role IN ('owner', 'admin', 'lead', 'marketer', 'reviewer', 'viewer')),
+  password_hash TEXT,
+  auth_provider VARCHAR(32) NOT NULL DEFAULT 'password',
+  google_sub VARCHAR(128),
+  email_verified BOOLEAN NOT NULL DEFAULT FALSE,
+  avatar_url TEXT,
+  status VARCHAR(32) NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended', 'deleted')),
+  deleted_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS teams (
+  team_id VARCHAR(64) PRIMARY KEY,
+  org_id VARCHAR(64) NOT NULL REFERENCES organizations(org_id) ON DELETE CASCADE,
+  name VARCHAR(120) NOT NULL,
+  department VARCHAR(64) NOT NULL DEFAULT 'Marketing',
+  lead_user_id VARCHAR(64) REFERENCES users(user_id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT uq_team_name_per_org UNIQUE (org_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS org_memberships (
+  membership_id VARCHAR(64) PRIMARY KEY,
+  org_id VARCHAR(64) NOT NULL REFERENCES organizations(org_id) ON DELETE CASCADE,
+  user_id VARCHAR(64) NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+  team_id VARCHAR(64) REFERENCES teams(team_id) ON DELETE SET NULL,
+  role VARCHAR(32) NOT NULL CHECK (role IN ('owner', 'admin', 'lead', 'marketer', 'reviewer', 'viewer')),
+  title VARCHAR(96),
+  reports_to_user_id VARCHAR(64) REFERENCES users(user_id) ON DELETE SET NULL,
+  status VARCHAR(32) NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT uq_org_membership UNIQUE (org_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS team_invitations (
+  invite_id VARCHAR(64) PRIMARY KEY,
+  org_id VARCHAR(64) NOT NULL REFERENCES organizations(org_id) ON DELETE CASCADE,
+  team_id VARCHAR(64) REFERENCES teams(team_id) ON DELETE SET NULL,
+  email VARCHAR(255) NOT NULL,
+  target_role VARCHAR(32) NOT NULL CHECK (target_role IN ('admin', 'lead', 'marketer', 'reviewer', 'viewer')),
+  token_hash VARCHAR(64) UNIQUE NOT NULL,
+  invited_by VARCHAR(64) NOT NULL REFERENCES users(user_id),
+  status VARCHAR(32) NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'ACCEPTED', 'REVOKED', 'EXPIRED')),
+  expires_at TIMESTAMPTZ NOT NULL,
+  accepted_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS auth_sessions (
+  session_id VARCHAR(64) PRIMARY KEY,
+  user_id VARCHAR(64) NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+  org_id VARCHAR(64) REFERENCES organizations(org_id) ON DELETE SET NULL,
+  token_family_id VARCHAR(64) NOT NULL,
+  refresh_token_hash VARCHAR(64) UNIQUE NOT NULL,
+  device_label VARCHAR(128),
+  user_agent TEXT,
+  ip_address VARCHAR(64),
+  expires_at TIMESTAMPTZ NOT NULL,
+  revoked_at TIMESTAMPTZ,
+  replaced_by_session_id VARCHAR(64),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS verification_tokens (
+  token_id VARCHAR(64) PRIMARY KEY,
+  user_id VARCHAR(64) NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+  purpose VARCHAR(32) NOT NULL CHECK (purpose IN ('email_verify', 'password_reset')),
+  token_hash VARCHAR(64) UNIQUE NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  consumed_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -23,6 +108,7 @@ CREATE TABLE IF NOT EXISTS users (
 -- --------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS campaigns (
   campaign_id VARCHAR(64) PRIMARY KEY,
+  org_id VARCHAR(64) NOT NULL DEFAULT 'org-demo-bitloggers',
   title VARCHAR(255) NOT NULL,
   owner_id VARCHAR(64) NOT NULL REFERENCES users(user_id),
   status VARCHAR(32) NOT NULL CHECK (status IN ('Draft', 'Submitted', 'Approved', 'ChangesRequested', 'Rejected', 'Scheduled', 'Completed')),
@@ -95,6 +181,7 @@ CREATE TABLE IF NOT EXISTS approval_decisions (
 -- --------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS schedules (
   schedule_id VARCHAR(64) PRIMARY KEY,
+  org_id VARCHAR(64) NOT NULL DEFAULT 'org-demo-bitloggers',
   campaign_id VARCHAR(64) NOT NULL REFERENCES campaigns(campaign_id) ON DELETE CASCADE,
   version_id VARCHAR(64) NOT NULL REFERENCES campaign_versions(version_id) ON DELETE CASCADE,
   decision_id VARCHAR(64) NOT NULL REFERENCES approval_decisions(decision_id),
@@ -138,6 +225,7 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
 -- --------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS outbox_events (
   event_id VARCHAR(64) PRIMARY KEY,
+  org_id VARCHAR(64) NOT NULL DEFAULT 'org-demo-bitloggers',
   event_type VARCHAR(64) NOT NULL,
   payload JSONB NOT NULL,
   status VARCHAR(32) NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'PROCESSING', 'PROCESSED', 'FAILED')),
@@ -154,6 +242,7 @@ CREATE TABLE IF NOT EXISTS outbox_events (
 -- --------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS discussions (
   message_id VARCHAR(64) PRIMARY KEY,
+  org_id VARCHAR(64) NOT NULL DEFAULT 'org-demo-bitloggers',
   campaign_id VARCHAR(64) NOT NULL REFERENCES campaigns(campaign_id) ON DELETE CASCADE,
   user_id VARCHAR(64) NOT NULL REFERENCES users(user_id),
   content TEXT NOT NULL,
@@ -180,6 +269,7 @@ CREATE INDEX IF NOT EXISTS idx_discussions_version_id ON discussions(version_id)
 -- --------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS notifications (
   notification_id VARCHAR(64) PRIMARY KEY,
+  org_id VARCHAR(64) NOT NULL DEFAULT 'org-demo-bitloggers',
   recipient_id VARCHAR(64) NOT NULL REFERENCES users(user_id),
   campaign_id VARCHAR(64) REFERENCES campaigns(campaign_id) ON DELETE CASCADE,
   event_type VARCHAR(64) NOT NULL,
@@ -198,6 +288,7 @@ CREATE TABLE IF NOT EXISTS notifications (
 -- --------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS audit_events (
   event_id VARCHAR(64) NOT NULL,
+  org_id VARCHAR(64) NOT NULL DEFAULT 'org-demo-bitloggers',
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   campaign_id VARCHAR(64),
   version_id VARCHAR(64),
@@ -234,6 +325,7 @@ SELECT create_hypertable('campaign_version_history', 'created_at', if_not_exists
 -- --------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS diagnostic_logs (
   log_id VARCHAR(64) NOT NULL,
+  org_id VARCHAR(64) NOT NULL DEFAULT 'org-demo-bitloggers',
   recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   correlation_id VARCHAR(64) NOT NULL,
   campaign_id VARCHAR(64),
@@ -254,6 +346,7 @@ SELECT create_hypertable('diagnostic_logs', 'recorded_at', if_not_exists => TRUE
 -- --------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS kpi_metric_snapshots (
   snapshot_id VARCHAR(64) NOT NULL,
+  org_id VARCHAR(64) NOT NULL DEFAULT 'org-demo-bitloggers',
   recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   campaign_id VARCHAR(64) NOT NULL,
   channel VARCHAR(64) NOT NULL,
@@ -274,10 +367,18 @@ CREATE TABLE IF NOT EXISTS kpi_metric_snapshots (
 SELECT create_hypertable('kpi_metric_snapshots', 'recorded_at', if_not_exists => TRUE);
 
 -- Indexes for lightning fast lookups
+CREATE INDEX IF NOT EXISTS idx_campaigns_org_status ON campaigns(org_id, status);
 CREATE INDEX IF NOT EXISTS idx_campaigns_owner ON campaigns(owner_id);
 CREATE INDEX IF NOT EXISTS idx_campaigns_status ON campaigns(status);
 CREATE INDEX IF NOT EXISTS idx_versions_campaign ON campaign_versions(campaign_id);
+CREATE INDEX IF NOT EXISTS idx_schedules_org_channel_dates ON schedules(org_id, channel, starts_at, ends_at);
 CREATE INDEX IF NOT EXISTS idx_schedules_channel_dates ON schedules(channel, starts_at, ends_at);
 CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox_events(status, next_retry_at) WHERE status IN ('PENDING', 'FAILED');
 CREATE INDEX IF NOT EXISTS idx_notifications_recipient ON notifications(recipient_id, is_read);
+CREATE INDEX IF NOT EXISTS idx_users_google_sub ON users(google_sub) WHERE google_sub IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_org_memberships_user ON org_memberships(user_id, status);
+CREATE INDEX IF NOT EXISTS idx_org_memberships_org ON org_memberships(org_id, status);
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id, revoked_at);
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_family ON auth_sessions(token_family_id);
+CREATE INDEX IF NOT EXISTS idx_team_invitations_email ON team_invitations(org_id, email, status);
 
