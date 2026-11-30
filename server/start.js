@@ -15,7 +15,7 @@ async function bootstrap() {
   }
 
   // Background worker polling transactional outbox every 4 seconds
-  setInterval(async () => {
+  const outboxTimer = setInterval(async () => {
     try {
       await outbox.processPendingEvents();
     } catch (err) {
@@ -23,11 +23,35 @@ async function bootstrap() {
     }
   }, 4000);
 
-  app.listen(PORT, () => {
+  const server = app.listen(PORT, () => {
     console.log(`\n🚀 Bit Loggers Backend API running on http://localhost:${PORT}`);
     console.log(`🐘 Connected to PostgreSQL + TimescaleDB`);
     console.log(`📡 Transactional Outbox Worker active (polling interval: 4s)`);
   });
+
+  let shuttingDown = false;
+  const shutdown = async (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`\n[SHUTDOWN] Received ${signal}. Draining HTTP server and database pool...`);
+    clearInterval(outboxTimer);
+    server.close(async () => {
+      try {
+        if (db?.pool) {
+          await db.pool.end();
+        }
+        console.log('✅ [SHUTDOWN] Clean exit complete.');
+        process.exit(0);
+      } catch (err) {
+        console.error('[SHUTDOWN] Error closing pool:', err.message);
+        process.exit(1);
+      }
+    });
+    setTimeout(() => process.exit(1), 10000).unref();
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 bootstrap().catch((err) => {

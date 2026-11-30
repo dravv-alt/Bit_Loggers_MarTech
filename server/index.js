@@ -11,6 +11,13 @@ import { WorkflowService } from './workflow.js';
 import { AIService } from './ai.js';
 import { AuthService } from './auth.js';
 import { OrganizationService } from './orgs.js';
+import {
+  authRateLimitKey,
+  createCorsOptions,
+  createRateLimiter,
+  createSecurityHeadersMiddleware,
+  validateProductionEnvironment,
+} from './security.js';
 import { generateEnterpriseSyntheticData } from './synthetic-data.js';
 import {
   ORG_ROLES,
@@ -36,9 +43,33 @@ function handleServiceError(res, req, err, fallbackCode = 'INTERNAL_ERROR') {
 }
 
 export async function createApp() {
+  validateProductionEnvironment();
+
   const app = express();
-  app.use(cors());
-  app.use(express.json());
+  const isProduction = process.env.NODE_ENV === 'production';
+  app.disable('x-powered-by');
+  if (isProduction || process.env.TRUST_PROXY === 'true') {
+    app.set('trust proxy', 1);
+  }
+
+  app.use(createSecurityHeadersMiddleware({ isProduction }));
+  app.use(cors(createCorsOptions()));
+  app.use(express.json({ limit: process.env.JSON_BODY_LIMIT || '1mb' }));
+
+  const authRateLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    maxRequests: Number(process.env.AUTH_RATE_LIMIT_MAX) || 15,
+    keyPrefix: 'auth',
+    keyFn: authRateLimitKey,
+    message: 'Too many authentication attempts. Please wait a few minutes before trying again.',
+  });
+
+  const apiRateLimiter = createRateLimiter({
+    windowMs: 60 * 1000,
+    maxRequests: Number(process.env.API_RATE_LIMIT_MAX) || 300,
+    keyPrefix: 'api',
+    message: 'API request rate limit exceeded. Please slow down and retry shortly.',
+  });
 
   // Initialize modular services with PostgreSQL + TimescaleDB
   const db = await initDatabase();
@@ -119,7 +150,7 @@ export async function createApp() {
     }),
   });
 
-  app.post('/api/auth/signup', async (req, res) => {
+  app.post('/api/auth/signup', authRateLimiter, async (req, res) => {
     try {
       const { name, email, password, org_name, orgName, invite_token, inviteToken, industry, currency } = req.body || {};
       const session = await auth.signup({
@@ -138,7 +169,7 @@ export async function createApp() {
     }
   });
 
-  app.post('/api/auth/login', async (req, res) => {
+  app.post('/api/auth/login', authRateLimiter, async (req, res) => {
     try {
       const { email, password, org_id, orgId } = req.body || {};
       const session = await auth.login({
@@ -153,7 +184,7 @@ export async function createApp() {
     }
   });
 
-  app.post('/api/auth/google', async (req, res) => {
+  app.post('/api/auth/google', authRateLimiter, async (req, res) => {
     try {
       const { id_token, idToken, org_name, orgName, invite_token, inviteToken } = req.body || {};
       const session = await auth.loginWithGoogle({
@@ -168,7 +199,7 @@ export async function createApp() {
     }
   });
 
-  app.post('/api/auth/demo-login', devOnly, async (req, res) => {
+  app.post('/api/auth/demo-login', devOnly, authRateLimiter, async (req, res) => {
     try {
       const { user_id, userId, org_id, orgId } = req.body || {};
       const session = await auth.demoLogin({
@@ -205,7 +236,7 @@ export async function createApp() {
     }
   });
 
-  app.post('/api/auth/verify-email', async (req, res) => {
+  app.post('/api/auth/verify-email', authRateLimiter, async (req, res) => {
     try {
       const result = await auth.verifyEmail({ token: req.body?.token });
       res.json(result);
@@ -214,7 +245,7 @@ export async function createApp() {
     }
   });
 
-  app.post('/api/auth/forgot-password', async (req, res) => {
+  app.post('/api/auth/forgot-password', authRateLimiter, async (req, res) => {
     try {
       const result = await auth.requestPasswordReset({ email: req.body?.email });
       res.json(result);
@@ -223,7 +254,7 @@ export async function createApp() {
     }
   });
 
-  app.post('/api/auth/reset-password', async (req, res) => {
+  app.post('/api/auth/reset-password', authRateLimiter, async (req, res) => {
     try {
       const result = await auth.resetPassword({
         token: req.body?.token,
@@ -255,8 +286,8 @@ export async function createApp() {
     }
   };
 
-  app.use('/api', requireAuth);
-  app.use('/campaigns', requireAuth);
+  app.use('/api', apiRateLimiter, requireAuth);
+  app.use('/campaigns', apiRateLimiter, requireAuth);
 
   // --- Protected Identity, Organization & Team Hierarchy Endpoints ---
   app.get('/api/auth/me', async (req, res) => {
@@ -1083,6 +1114,44 @@ export async function createApp() {
     const indexPath = path.join(reactDist, 'index.html');
     res.sendFile(indexPath, (err) => {
       if (err) next();
+    });
+  });
+
+  // Unmatched API routes return clean structured JSON 404
+  app.use(['/api', '/campaigns'], (req, res) => {
+    res.status(404).json({
+      error: {
+        code: 'API_NOT_FOUND',
+        message: `Endpoint ${req.method} ${req.originalUrl} does not exist.`,
+        correlation_id: req.correlationId,
+      },
+    });
+  });
+
+  // Global error handler (CORS origin errors, malformed JSON bodies, unhandled throws)
+  app.use((err, req, res, _next) => {
+    if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
+      return res.status(400).json({
+        error: {
+          code: 'INVALID_JSON',
+          message: 'Malformed JSON request payload.',
+          correlation_id: req.correlationId,
+        },
+      });
+    }
+    const status = err?.status || 500;
+    const isServerFault = status >= 500;
+    if (isServerFault) {
+      console.error(`[ERROR] ${req.method} ${req.originalUrl} (${req.correlationId}):`, err);
+    }
+    return res.status(status).json({
+      error: {
+        code: err?.code || (isServerFault ? 'INTERNAL_ERROR' : 'REQUEST_ERROR'),
+        message: isServerFault && isProduction
+          ? 'An unexpected internal error occurred.'
+          : (err?.message || 'Unexpected server error.'),
+        correlation_id: req.correlationId,
+      },
     });
   });
 

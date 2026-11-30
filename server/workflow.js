@@ -1039,13 +1039,23 @@ export class WorkflowService {
         [campaignId]
       );
 
-      // 5. Insert Schedule Record
-      await client.query(
-        `INSERT INTO schedules 
-         (schedule_id, org_id, campaign_id, version_id, decision_id, channel, starts_at, ends_at, status, created_by, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'ACTIVE', $9, $10)`,
-        [scheduleId, campaignOrgId, campaignId, versionId, decision.decision_id, channel, start.toISOString(), end.toISOString(), user.id, now]
-      );
+      // 5. Insert Schedule Record (also guarded by PostgreSQL btree_gist exclusion constraint 23P01)
+      try {
+        await client.query(
+          `INSERT INTO schedules 
+           (schedule_id, org_id, campaign_id, version_id, decision_id, channel, starts_at, ends_at, status, created_by, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'ACTIVE', $9, $10)`,
+          [scheduleId, campaignOrgId, campaignId, versionId, decision.decision_id, channel, start.toISOString(), end.toISOString(), user.id, now]
+        );
+      } catch (dbErr) {
+        if (dbErr?.code === '23P01') {
+          const err = new Error(`Scheduling conflict: Channel "${channel}" is already booked during this flight window.`);
+          err.code = 'SCHEDULING_CONFLICT';
+          err.status = 409;
+          throw err;
+        }
+        throw dbErr;
+      }
 
       // 5. Update Campaign State
       await client.query(

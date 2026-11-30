@@ -6,6 +6,7 @@
 -- ====================================================================
 
 CREATE EXTENSION IF NOT EXISTS timescaledb CASCADE;
+CREATE EXTENSION IF NOT EXISTS btree_gist;
 
 -- --------------------------------------------------------------------
 -- 0. ORGANIZATIONS, TEAMS & MULTI-TENANCY (Prod Foundation)
@@ -240,6 +241,7 @@ CREATE TABLE IF NOT EXISTS outbox_events (
   attempts INT NOT NULL DEFAULT 0,
   max_attempts INT NOT NULL DEFAULT 3,
   next_retry_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  locked_at TIMESTAMPTZ,
   error_log TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   processed_at TIMESTAMPTZ

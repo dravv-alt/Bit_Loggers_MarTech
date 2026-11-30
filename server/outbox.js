@@ -33,6 +33,7 @@ export class OutboxService {
     this.diagnostics = diagnostics;
     this.emailService = emailService || new EmailService();
     this.maxAttempts = OUTBOX_DELIVERY_MACHINE.maxAttempts;
+    this._isPolling = false;
   }
 
   get isEmailServiceFailing() {
@@ -51,36 +52,72 @@ export class OutboxService {
     this.emailService.setFailing(failing);
   }
 
-  // Poll and process due outbox events cleanly through PENDING/FAILED -> PROCESSING -> PROCESSED|FAILED
-  async processPendingEvents(options = {}) {
-    try {
-      const force = options.force === true;
-      const dueQuery = force
-        ? `
-          SELECT * FROM outbox_events
+  async _claimBatch({ force = false, batchSize = 20 } = {}) {
+    const claimSql = force
+      ? `
+        WITH claimed AS (
+          SELECT event_id
+          FROM outbox_events
           WHERE status IN ('PENDING', 'FAILED')
-          ORDER BY created_at DESC
-          LIMIT 20
-        `
-        : `
-          SELECT * FROM outbox_events
-          WHERE (status = 'PENDING' OR (status = 'FAILED' AND attempts < max_attempts))
+             OR (status = 'PROCESSING' AND (locked_at IS NULL OR locked_at < NOW() - INTERVAL '2 minutes'))
+          ORDER BY created_at ASC
+          LIMIT $1
+          FOR UPDATE SKIP LOCKED
+        )
+        UPDATE outbox_events o
+        SET status = 'PROCESSING',
+            locked_at = NOW()
+        FROM claimed c
+        WHERE o.event_id = c.event_id
+        RETURNING o.*
+      `
+      : `
+        WITH claimed AS (
+          SELECT event_id
+          FROM outbox_events
+          WHERE (
+            (status = 'PENDING' OR (status = 'FAILED' AND attempts < max_attempts))
             AND next_retry_at <= NOW()
-          ORDER BY created_at DESC
-          LIMIT 20
-        `;
-      const res = await this.db.query(dueQuery);
-      const events = res.rows;
+          )
+             OR (status = 'PROCESSING' AND (locked_at IS NULL OR locked_at < NOW() - INTERVAL '2 minutes'))
+          ORDER BY created_at ASC
+          LIMIT $1
+          FOR UPDATE SKIP LOCKED
+        )
+        UPDATE outbox_events o
+        SET status = 'PROCESSING',
+            locked_at = NOW()
+        FROM claimed c
+        WHERE o.event_id = c.event_id
+        RETURNING o.*
+      `;
+
+    if (typeof this.db.withTransaction === 'function') {
+      return await this.db.withTransaction(async (client) => {
+        const res = await client.query(claimSql, [batchSize]);
+        return res.rows || [];
+      });
+    }
+    const res = await this.db.query(claimSql, [batchSize]);
+    return res.rows || [];
+  }
+
+  // Poll and process due outbox events atomically using PostgreSQL FOR UPDATE SKIP LOCKED
+  async processPendingEvents(options = {}) {
+    const force = options.force === true;
+    if (this._isPolling && !force) {
+      return [];
+    }
+
+    this._isPolling = true;
+    try {
+      const batchSize = Math.max(1, Math.min(Number(options.batchSize) || 20, 100));
+      const events = await this._claimBatch({ force, batchSize });
       if (events.length === 0) return [];
 
       const results = [];
 
       for (const evt of events) {
-        await this.db.query(
-          `UPDATE outbox_events SET status = 'PROCESSING' WHERE event_id = $1`,
-          [evt.event_id]
-        );
-
         let payload = evt.payload;
         if (typeof payload === 'string') {
           try {
@@ -91,6 +128,7 @@ export class OutboxService {
         }
 
         const { recipients = [], title, message, campaign_id, correlation_id } = payload;
+        const orgId = evt.org_id || payload.org_id || 'org-demo-bitloggers';
         let allChannelsSucceeded = true;
         let failureReason = null;
         const notifTitle = title || evt.event_type;
@@ -103,7 +141,7 @@ export class OutboxService {
               to: recipientId,
               subject: notifTitle,
               body: notifBody,
-              metadata: { campaign_id, correlation_id }
+              metadata: { campaign_id, correlation_id, org_id: orgId }
             });
           } catch (emailErr) {
             allChannelsSucceeded = false;
@@ -114,21 +152,23 @@ export class OutboxService {
           try {
             const existing = await this.db.query(
               `SELECT 1 FROM notifications
-               WHERE recipient_id = $1
-                 AND event_type = $2
-                 AND title = $3
-                 AND (($4::varchar IS NULL AND campaign_id IS NULL) OR campaign_id = $4)
+               WHERE org_id = $1
+                 AND recipient_id = $2
+                 AND event_type = $3
+                 AND title = $4
+                 AND (($5::varchar IS NULL AND campaign_id IS NULL) OR campaign_id = $5)
                LIMIT 1`,
-              [recipientId, evt.event_type, notifTitle, campaign_id || null]
+              [orgId, recipientId, evt.event_type, notifTitle, campaign_id || null]
             );
             if (existing.rows.length === 0) {
               const notifId = 'notif-' + crypto.randomUUID().slice(0, 8);
               await this.db.query(
                 `INSERT INTO notifications 
-                 (notification_id, recipient_id, campaign_id, event_type, title, body, is_read, created_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, FALSE, NOW())`,
+                 (notification_id, org_id, recipient_id, campaign_id, event_type, title, body, is_read, created_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, FALSE, NOW())`,
                 [
                   notifId,
+                  orgId,
                   recipientId,
                   campaign_id || null,
                   evt.event_type,
@@ -145,7 +185,7 @@ export class OutboxService {
         if (allChannelsSucceeded) {
           await this.db.query(
             `UPDATE outbox_events 
-             SET status = 'PROCESSED', processed_at = NOW(), error_log = NULL
+             SET status = 'PROCESSED', processed_at = NOW(), locked_at = NULL, error_log = NULL
              WHERE event_id = $1`,
             [evt.event_id]
           );
@@ -167,7 +207,7 @@ export class OutboxService {
           const newStatus = (this.isEmailServiceFailing || nextAttempts >= cap) ? 'FAILED' : 'PENDING';
           await this.db.query(
             `UPDATE outbox_events
-             SET status = $1, attempts = $2, error_log = $3, next_retry_at = NOW() + ($4 || ' seconds')::INTERVAL
+             SET status = $1, attempts = $2, error_log = $3, locked_at = NULL, next_retry_at = NOW() + ($4 || ' seconds')::INTERVAL
              WHERE event_id = $5`,
             [newStatus, nextAttempts, failureReason, backoffSeconds.toString(), evt.event_id]
           );
@@ -179,6 +219,8 @@ export class OutboxService {
     } catch (err) {
       console.error('[OUTBOX] Error in processPendingEvents:', err.message);
       return [];
+    } finally {
+      this._isPolling = false;
     }
   }
 }

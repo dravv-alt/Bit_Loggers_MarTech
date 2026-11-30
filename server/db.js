@@ -123,11 +123,37 @@ export async function initDatabase(maxRetries = 6, retryDelay = 2500) {
         ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS is_brief_request BOOLEAN NOT NULL DEFAULT FALSE;
         ALTER TABLE schedules ADD COLUMN IF NOT EXISTS org_id VARCHAR(64) NOT NULL DEFAULT 'org-demo-bitloggers';
         ALTER TABLE outbox_events ADD COLUMN IF NOT EXISTS org_id VARCHAR(64) NOT NULL DEFAULT 'org-demo-bitloggers';
+        ALTER TABLE outbox_events ADD COLUMN IF NOT EXISTS locked_at TIMESTAMPTZ;
         ALTER TABLE notifications ADD COLUMN IF NOT EXISTS org_id VARCHAR(64) NOT NULL DEFAULT 'org-demo-bitloggers';
         ALTER TABLE discussions ADD COLUMN IF NOT EXISTS org_id VARCHAR(64) NOT NULL DEFAULT 'org-demo-bitloggers';
         ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS org_id VARCHAR(64) NOT NULL DEFAULT 'org-demo-bitloggers';
         ALTER TABLE diagnostic_logs ADD COLUMN IF NOT EXISTS org_id VARCHAR(64) NOT NULL DEFAULT 'org-demo-bitloggers';
         ALTER TABLE kpi_metric_snapshots ADD COLUMN IF NOT EXISTS org_id VARCHAR(64) NOT NULL DEFAULT 'org-demo-bitloggers';
+
+        CREATE INDEX IF NOT EXISTS idx_outbox_locked_at ON outbox_events(status, locked_at) WHERE status = 'PROCESSING';
+      `);
+
+      // Enforce database-level overlap protection per org & channel using btree_gist exclusion constraint
+      await client.query(`
+        DO $$
+        BEGIN
+          IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint WHERE conname = 'excl_no_overlapping_active_schedules'
+          ) THEN
+            ALTER TABLE schedules
+              ADD CONSTRAINT excl_no_overlapping_active_schedules
+              EXCLUDE USING gist (
+                org_id WITH =,
+                channel WITH =,
+                tstzrange(starts_at, ends_at, '[)') WITH &&
+              ) WHERE (status = 'ACTIVE');
+          END IF;
+        EXCEPTION
+          WHEN exclusion_violation THEN
+            RAISE NOTICE 'Skipped btree_gist exclusion constraint creation due to existing overlapping active schedules.';
+          WHEN undefined_object OR feature_not_supported THEN
+            RAISE NOTICE 'Skipped btree_gist exclusion constraint because btree_gist extension is unavailable.';
+        END $$;
       `);
     }
 
