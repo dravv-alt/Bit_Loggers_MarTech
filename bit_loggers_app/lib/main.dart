@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
+import 'core/app_lifecycle_manager.dart';
 import 'models/models.dart';
 import 'services/api_service.dart';
 import 'theme/app_theme.dart';
@@ -18,6 +19,8 @@ import 'v3/v3_shell.dart';
 import 'v3/v3_tokens.dart';
 
 void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  AppLifecycleManager.instance.initialize();
   runApp(const BitLoggersApp());
 }
 
@@ -47,7 +50,7 @@ class _BitLoggersAppState extends State<BitLoggersApp> {
     } else if (themeParam != null && themeParam.isNotEmpty) {
       _appVersion = 'v1';
     } else {
-      _appVersion = 'v2';
+      _appVersion = 'v3';
     }
 
     final darkParam = Uri.base.queryParameters['dark'] ?? Uri.base.queryParameters['mode'];

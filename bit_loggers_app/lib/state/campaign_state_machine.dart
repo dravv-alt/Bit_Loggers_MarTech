@@ -59,7 +59,7 @@ enum CampaignStage {
       case CampaignStage.approved:
         return const [CampaignStage.scheduled, CampaignStage.draft];
       case CampaignStage.scheduled:
-        return const [CampaignStage.scheduled, CampaignStage.completed, CampaignStage.draft];
+        return const [CampaignStage.scheduled, CampaignStage.approved, CampaignStage.completed, CampaignStage.draft];
       case CampaignStage.rejected:
         return const [CampaignStage.draft];
       case CampaignStage.completed:
@@ -562,6 +562,28 @@ class CampaignStateMachine {
             DiagnosticOutcome.fromRaw('ERROR') == DiagnosticOutcome.failure &&
             OutboxDeliveryState.fromRaw('PROCESSING') == OutboxDeliveryState.processing,
         note: 'Queue retries and telemetry severity retain exact state.',
+      ),
+      (
+        id: 'SM-09',
+        qa: 'QA-01',
+        name: 'Scheduled campaigns allow unschedule return to Approved and completion',
+        run: () {
+          final sched = CampaignStage.scheduled;
+          return sched.allowedNextStages.contains(CampaignStage.approved) &&
+              sched.allowedNextStages.contains(CampaignStage.completed);
+        },
+        note: 'Flight schedule release transitions state back to Approved for rescheduling.',
+      ),
+      (
+        id: 'SM-10',
+        qa: 'QA-01',
+        name: 'Owner or admin can schedule/unschedule while reviewer cannot',
+        run: () {
+          final ownerCaps = evaluate(mk('Scheduled'), marketer);
+          final revCaps = evaluate(mk('Scheduled'), reviewer);
+          return ownerCaps.canSchedule && !revCaps.canSchedule;
+        },
+        note: 'Separation of duties protects booked production windows.',
       ),
     ];
 

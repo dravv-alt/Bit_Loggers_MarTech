@@ -1,9 +1,13 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import '../core/mobile_permission_manager.dart';
+import '../core/mobile_permission_manager.dart';
 import '../models/models.dart';
 import '../services/api_service.dart';
+import '../services/in_app_notification_service.dart';
 import '../state/campaign_state_machine.dart';
+import '../widgets/animated_notification_banner.dart';
 import 'v3_analytics_view.dart';
 import 'v3_calendar_view.dart';
 import 'v3_components.dart';
@@ -14,20 +18,6 @@ import 'v3_pipeline_view.dart';
 import 'v3_proposal_studio_modal.dart';
 import 'v3_sidebar.dart';
 import 'v3_tokens.dart';
-
-class _ToastEntry {
-  final String id;
-  final String title;
-  final String description;
-  final String status;
-
-  const _ToastEntry({
-    required this.id,
-    required this.title,
-    required this.description,
-    required this.status,
-  });
-}
 
 class _SectionMeta {
   final String title;
@@ -106,12 +96,11 @@ class _V3ShellState extends State<V3Shell> {
   Campaign? _editingCampaign;
   bool _deepLinkHandled = false;
 
-  final List<_ToastEntry> _toasts = [];
-
   @override
   void initState() {
     super.initState();
     _activeSection = _meta.containsKey(widget.initialSection) ? widget.initialSection : 'pipeline';
+    MobilePermissionManager.instance.refreshAll();
     _loadWorkspace();
   }
 
@@ -162,17 +151,11 @@ class _V3ShellState extends State<V3Shell> {
   }
 
   void _pushToast(String title, String description, [String status = 'information']) {
-    final id = 't-${DateTime.now().microsecondsSinceEpoch}';
-    if (!mounted) return;
-    setState(() {
-      _toasts.insert(0, _ToastEntry(id: id, title: title, description: description, status: status));
-      if (_toasts.length > 3) _toasts.removeLast();
-    });
-    Timer(const Duration(milliseconds: 4200), () {
-      if (mounted) {
-        setState(() => _toasts.removeWhere((t) => t.id == id));
-      }
-    });
+    InAppNotificationController.instance.show(
+      title: title,
+      message: description,
+      type: status,
+    );
   }
 
   void _selectUser(User u) {
@@ -406,71 +389,14 @@ class _V3ShellState extends State<V3Shell> {
                 ),
               ),
 
-            // Bottom-Right BoardUI Toasts
-            if (_toasts.isNotEmpty)
-              Positioned(
-                right: 16,
-                bottom: 16,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: _toasts.map((t) {
-                    final tone = t.status == 'success'
-                        ? 'lime'
-                        : t.status == 'error'
-                            ? 'rose'
-                            : 'blue';
-                    final c = p.chipColors(tone);
-                    return Container(
-                      width: 320,
-                      margin: const EdgeInsets.only(top: 8),
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: p.bgPrimary,
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(color: p.borderDefault),
-                        boxShadow: [
-                          BoxShadow(
-                            color: Colors.black.withOpacity(0.14),
-                            blurRadius: 16,
-                            offset: const Offset(0, 4),
-                          ),
-                        ],
-                      ),
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Container(
-                            width: 24,
-                            height: 24,
-                            decoration: BoxDecoration(color: c.bg, shape: BoxShape.circle),
-                            child: Icon(
-                              t.status == 'error'
-                                  ? Icons.error_outline_rounded
-                                  : Icons.check_circle_outline_rounded,
-                              size: 14,
-                              color: c.fg,
-                            ),
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(t.title, style: V3Tokens.bodyMedium(p)),
-                                Text(t.description, style: V3Tokens.caption(p)),
-                              ],
-                            ),
-                          ),
-                          GestureDetector(
-                            onTap: () => setState(() => _toasts.removeWhere((x) => x.id == t.id)),
-                            child: Icon(Icons.close_rounded, size: 15, color: p.iconSecondary),
-                          ),
-                        ],
-                      ),
-                    );
-                  }).toList(),
-                ),
-              ),
+            // Animated In-App Notification Overlay with spring curves, swipe dismiss & haptics
+            AnimatedNotificationBannerOverlay(
+              palette: p,
+              onInspectCampaign: (cid) => setState(() {
+                _inspectInitialTab = 'overview';
+                _inspectCampaignId = cid;
+              }),
+            ),
           ],
         ),
       ),
