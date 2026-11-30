@@ -106,9 +106,21 @@ export async function initDatabase(maxRetries = 6, retryDelay = 2500) {
         ALTER TABLE users ADD COLUMN IF NOT EXISTS status VARCHAR(32) NOT NULL DEFAULT 'active';
         ALTER TABLE users ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
         ALTER TABLE users DROP CONSTRAINT IF EXISTS users_role_check;
-        ALTER TABLE users ADD CONSTRAINT users_role_check CHECK (role IN ('owner', 'admin', 'lead', 'marketer', 'reviewer', 'viewer'));
+        ALTER TABLE users ADD CONSTRAINT users_role_check CHECK (role IN ('org_owner', 'org_admin', 'workspace_manager', 'contributor', 'reviewer', 'client_guest', 'stakeholder', 'owner', 'admin', 'lead', 'marketer', 'viewer'));
+        ALTER TABLE org_memberships ADD COLUMN IF NOT EXISTS assigned_client_ids JSONB NOT NULL DEFAULT '[]'::jsonb;
+        ALTER TABLE org_memberships DROP CONSTRAINT IF EXISTS org_memberships_role_check;
+        ALTER TABLE org_memberships ADD CONSTRAINT org_memberships_role_check CHECK (role IN ('org_owner', 'org_admin', 'workspace_manager', 'contributor', 'reviewer', 'client_guest', 'stakeholder', 'owner', 'admin', 'lead', 'marketer', 'viewer'));
+        ALTER TABLE team_invitations DROP CONSTRAINT IF EXISTS team_invitations_target_role_check;
+        ALTER TABLE team_invitations ADD CONSTRAINT team_invitations_target_role_check CHECK (target_role IN ('org_admin', 'workspace_manager', 'contributor', 'reviewer', 'client_guest', 'stakeholder', 'admin', 'lead', 'marketer', 'viewer'));
 
         ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS org_id VARCHAR(64) NOT NULL DEFAULT 'org-demo-bitloggers';
+        ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS team_id VARCHAR(64);
+        ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS client_id VARCHAR(64);
+        ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS client_name VARCHAR(120);
+        ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS assigned_editor_ids JSONB NOT NULL DEFAULT '[]'::jsonb;
+        ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS assigned_reviewer_ids JSONB NOT NULL DEFAULT '[]'::jsonb;
+        ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS client_gate_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+        ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS is_brief_request BOOLEAN NOT NULL DEFAULT FALSE;
         ALTER TABLE schedules ADD COLUMN IF NOT EXISTS org_id VARCHAR(64) NOT NULL DEFAULT 'org-demo-bitloggers';
         ALTER TABLE outbox_events ADD COLUMN IF NOT EXISTS org_id VARCHAR(64) NOT NULL DEFAULT 'org-demo-bitloggers';
         ALTER TABLE notifications ADD COLUMN IF NOT EXISTS org_id VARCHAR(64) NOT NULL DEFAULT 'org-demo-bitloggers';
@@ -134,34 +146,43 @@ export async function initDatabase(maxRetries = 6, retryDelay = 2500) {
         VALUES ($1, $2, $3, $4, 'demo', TRUE, 'active')
         ON CONFLICT (user_id) DO NOTHING
       `;
-      await client.query(insertUser, ['usr-admin-1', 'Sarah Jenkins (Admin)', 'sarah.admin@bitloggers.com', 'admin']);
-      await client.query(insertUser, ['usr-marketer-1', 'Alice Cooper (Marketer)', 'alice.marketer@bitloggers.com', 'marketer']);
+      await client.query(insertUser, ['usr-admin-1', 'Sarah Jenkins (Org Owner)', 'sarah.admin@bitloggers.com', 'org_owner']);
+      await client.query(insertUser, ['usr-orgadmin-1', 'Devon Brooks (Org Admin)', 'devon.ops@bitloggers.com', 'org_admin']);
+      await client.query(insertUser, ['usr-manager-1', 'Priya Nair (Campaign Manager)', 'priya.manager@bitloggers.com', 'workspace_manager']);
+      await client.query(insertUser, ['usr-marketer-1', 'Alice Cooper (Contributor)', 'alice.marketer@bitloggers.com', 'contributor']);
       await client.query(insertUser, ['usr-reviewer-1', 'Marcus Vance (Reviewer)', 'marcus.reviewer@bitloggers.com', 'reviewer']);
       await client.query(insertUser, ['usr-reviewer-2', 'Elena Rostova (Compliance)', 'elena.compliance@bitloggers.com', 'reviewer']);
+      await client.query(insertUser, ['usr-client-1', 'Lucas Thorne (External Client)', 'lucas@acmeclient.com', 'client_guest']);
+      await client.query(insertUser, ['usr-stakeholder-1', 'Maya Lin (Read-Only Stakeholder)', 'maya.exec@bitloggers.com', 'stakeholder']);
     }
 
-    // Ensure seeded teams & memberships stay aligned cleanly
+    // Ensure seeded teams & memberships stay aligned cleanly across the 7-role hierarchy
     if (process.env.NODE_ENV !== 'production') {
       await client.query(
         `INSERT INTO teams (team_id, org_id, name, department)
          VALUES
            ('team-growth', 'org-demo-bitloggers', 'Growth & Paid Media', 'Marketing'),
-           ('team-compliance', 'org-demo-bitloggers', 'Brand & Legal Review', 'Compliance')
+           ('team-compliance', 'org-demo-bitloggers', 'Brand & Legal Review', 'Compliance'),
+           ('team-client-acme', 'org-demo-bitloggers', 'Acme Enterprise Account', 'Client Services')
          ON CONFLICT (team_id) DO NOTHING`
       );
       const demoMembers = [
-        ['mem-admin-1', 'usr-admin-1', 'team-growth', 'owner', 'VP Marketing Operations', null],
-        ['mem-marketer-1', 'usr-marketer-1', 'team-growth', 'marketer', 'Senior Campaign Strategist', 'usr-admin-1'],
-        ['mem-reviewer-1', 'usr-reviewer-1', 'team-compliance', 'reviewer', 'Compliance Lead', 'usr-admin-1'],
-        ['mem-reviewer-2', 'usr-reviewer-2', 'team-compliance', 'reviewer', 'Brand Safety Counsel', 'usr-admin-1'],
+        ['mem-admin-1', 'usr-admin-1', 'team-growth', 'org_owner', 'Founder & Org Owner', null, '[]'],
+        ['mem-orgadmin-1', 'usr-orgadmin-1', 'team-growth', 'org_admin', 'VP Security & Billing Admin', 'usr-admin-1', '[]'],
+        ['mem-manager-1', 'usr-manager-1', 'team-growth', 'workspace_manager', 'Campaign Operations Manager', 'usr-orgadmin-1', '["cli-acme","cli-nordic"]'],
+        ['mem-marketer-1', 'usr-marketer-1', 'team-growth', 'contributor', 'Senior Campaign Strategist', 'usr-manager-1', '[]'],
+        ['mem-reviewer-1', 'usr-reviewer-1', 'team-compliance', 'reviewer', 'Compliance Reviewer', 'usr-orgadmin-1', '[]'],
+        ['mem-reviewer-2', 'usr-reviewer-2', 'team-compliance', 'reviewer', 'Brand Safety Approver', 'usr-orgadmin-1', '[]'],
+        ['mem-client-1', 'usr-client-1', 'team-client-acme', 'client_guest', 'Client Brand Sponsor', null, '["cli-acme"]'],
+        ['mem-stakeholder-1', 'usr-stakeholder-1', 'team-growth', 'stakeholder', 'Finance Stakeholder', 'usr-admin-1', '["cli-acme","cli-nordic"]'],
       ];
-      for (const [mId, uId, tId, mRole, title, mgr] of demoMembers) {
+      for (const [mId, uId, tId, mRole, title, mgr, clientsJson] of demoMembers) {
         await client.query(
-          `INSERT INTO org_memberships (membership_id, org_id, user_id, team_id, role, title, reports_to_user_id, status)
-           SELECT $1, 'org-demo-bitloggers', $2, $3, $4, $5, $6, 'active'
+          `INSERT INTO org_memberships (membership_id, org_id, user_id, team_id, role, title, reports_to_user_id, assigned_client_ids, status)
+           SELECT $1, 'org-demo-bitloggers', $2, $3, $4, $5, $6, $7::jsonb, 'active'
            WHERE EXISTS (SELECT 1 FROM users WHERE user_id = $2)
            ON CONFLICT (org_id, user_id) DO NOTHING`,
-          [mId, uId, tId, mRole, title, mgr]
+          [mId, uId, tId, mRole, title, mgr, clientsJson]
         );
       }
     }

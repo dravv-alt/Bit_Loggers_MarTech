@@ -2,17 +2,26 @@ import assert from 'node:assert/strict';
 import {
   CAMPAIGN_STAGES,
   CAMPAIGN_TRANSITIONS,
+  ORG_ROLES,
+  ROLE_CAPABILITY_MATRIX,
   assertCampaignTransition,
   evaluateCampaignCapabilities,
   evaluateLockState,
+  evaluateOrgCapabilities,
   getStateMachineCatalog,
   normalizeCampaignStage,
+  normalizeRole,
 } from '../server/state-machines.js';
 
+const orgOwner = { id: 'usr-owner-1', name: 'Sarah Jenkins', role: 'org_owner' };
+const orgAdmin = { id: 'usr-admin-1', name: 'Devon Brooks', role: 'org_admin' };
+const manager = { id: 'usr-manager-1', name: 'Priya Nair', role: 'workspace_manager', assigned_client_ids: ['cli-acme'] };
 const marketer = { id: 'usr-marketer-1', name: 'Alice Cooper', role: 'marketer' };
 const otherMarketer = { id: 'usr-marketer-2', name: 'Bob Jones', role: 'marketer' };
 const reviewer = { id: 'usr-reviewer-1', name: 'Marcus Vance', role: 'reviewer' };
-const adminOwner = { id: 'usr-admin-1', name: 'Maya Lin', role: 'admin' };
+const clientGuest = { id: 'usr-client-1', name: 'Lucas Thorne', role: 'client_guest', assigned_client_ids: ['cli-acme'] };
+const stakeholder = { id: 'usr-stake-1', name: 'Maya Lin', role: 'stakeholder', assigned_client_ids: ['cli-acme'] };
+const adminOwner = { id: 'usr-admin-own', name: 'Maya Admin', role: 'admin' };
 
 const results = [];
 function check(name, fn) {
@@ -143,6 +152,67 @@ check('Completed campaigns are terminal for revisions', () => {
     (e) => e.code === 'INVALID_TRANSITION' && CAMPAIGN_STAGES.Completed.terminal === true,
   );
   assert.ok(CAMPAIGN_TRANSITIONS.REVISE_VERSION.from.includes('Approved'));
+});
+
+check('7-Role Hierarchy & 9 Capability Domains match governance specification', () => {
+  assert.equal(Object.keys(ORG_ROLES).length, 7);
+  assert.equal(Object.keys(ROLE_CAPABILITY_MATRIX).length, 9);
+  assert.equal(normalizeRole('marketer'), 'contributor');
+  assert.equal(normalizeRole('lead'), 'workspace_manager');
+  assert.equal(normalizeRole('viewer'), 'stakeholder');
+
+  const ownerCaps = evaluateOrgCapabilities(orgOwner);
+  const adminCaps = evaluateOrgCapabilities(orgAdmin);
+  assert.equal(ownerCaps.can_delete_org, true);
+  assert.equal(ownerCaps.can_manage_billing_sso, true);
+  assert.equal(adminCaps.can_delete_org, false);
+  assert.equal(adminCaps.can_manage_billing_sso, true);
+  assert.equal(adminCaps.team_management_scope, 'full');
+  assert.equal(evaluateOrgCapabilities(manager).team_management_scope, 'workspace_scoped');
+});
+
+check('Workspace Manager enforces Tier-1 budget cap (<$50k pass, >=$50k block)', () => {
+  const smallCamp = { campaign_id: 'c7a', owner_id: marketer.id, status: 'Submitted', budget: 25000 };
+  const bigCamp = { campaign_id: 'c7b', owner_id: marketer.id, status: 'Submitted', budget: 75000 };
+
+  assert.equal(assertCampaignTransition('Submitted', 'APPROVE_VERSION', manager, smallCamp, { spendCeilingUsd: 50000 }), 'Approved');
+  assert.throws(
+    () => assertCampaignTransition('Submitted', 'APPROVE_VERSION', manager, bigCamp, { spendCeilingUsd: 50000 }),
+    (e) => e.code === 'TIER_1_BUDGET_EXCEEDED' && e.status === 403,
+  );
+  // Org Admin & Reviewer override Tier-1 limit
+  assert.equal(assertCampaignTransition('Submitted', 'APPROVE_VERSION', orgAdmin, bigCamp, { spendCeilingUsd: 50000 }), 'Approved');
+  assert.equal(assertCampaignTransition('Submitted', 'APPROVE_VERSION', reviewer, bigCamp, { spendCeilingUsd: 50000 }), 'Approved');
+});
+
+check('External Client Guest & Stakeholder respect privacy, comment, and analytics walls', () => {
+  const clientCaps = evaluateOrgCapabilities(clientGuest);
+  const stakeCaps = evaluateOrgCapabilities(stakeholder);
+  const contribCaps = evaluateOrgCapabilities(marketer);
+
+  // Internal notes: Contributor/Stakeholder can read; Client Guest is strictly blocked
+  assert.equal(contribCaps.can_view_internal_notes, true);
+  assert.equal(stakeCaps.can_view_internal_notes, true);
+  assert.equal(clientCaps.can_view_internal_notes, false);
+
+  // Client-visible comments: Client Guest can post, Stakeholder is view-only
+  assert.equal(clientCaps.can_post_client_comments, true);
+  assert.equal(stakeCaps.can_post_client_comments, false);
+
+  // Cross-client analytics: Manager/Stakeholder scoped to assigned clients; Client/Contributor blocked
+  assert.equal(evaluateOrgCapabilities(manager).analytics_scope, 'assigned_clients');
+  assert.equal(stakeCaps.analytics_scope, 'assigned_clients');
+  assert.equal(clientCaps.can_view_cross_client_analytics, false);
+  assert.equal(contribCaps.can_view_cross_client_analytics, false);
+
+  // Client guest can only approve client-gate / assigned client campaigns
+  const unlinkedCamp = { campaign_id: 'c8a', owner_id: marketer.id, status: 'Submitted', client_id: 'cli-other', client_gate_enabled: false };
+  const linkedCamp = { campaign_id: 'c8b', owner_id: marketer.id, status: 'Submitted', client_id: 'cli-acme', client_gate_enabled: true };
+  assert.throws(
+    () => assertCampaignTransition('Submitted', 'APPROVE_VERSION', clientGuest, unlinkedCamp),
+    (e) => e.code === 'CLIENT_GATE_FORBIDDEN' && e.status === 403,
+  );
+  assert.equal(assertCampaignTransition('Submitted', 'APPROVE_VERSION', clientGuest, linkedCamp), 'Approved');
 });
 
 const failed = results.filter((r) => !r.passed).length;

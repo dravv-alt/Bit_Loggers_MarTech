@@ -299,7 +299,7 @@ export class AuthService {
 
   async getUserMemberships(clientOrDb, userId) {
     const res = await clientOrDb.query(
-      `SELECT m.membership_id, m.org_id, m.team_id, m.role, m.title, m.reports_to_user_id, m.status,
+      `SELECT m.membership_id, m.org_id, m.team_id, m.role, m.title, m.reports_to_user_id, m.assigned_client_ids, m.status,
               o.name as org_name, o.slug as org_slug, o.default_currency, o.spend_ceiling_usd, o.approval_policy,
               t.name as team_name, t.department as team_department
        FROM org_memberships m
@@ -366,13 +366,13 @@ export class AuthService {
 
     await client.query(
       `INSERT INTO org_memberships (membership_id, org_id, user_id, team_id, role, title, status)
-       VALUES ($1, $2, $3, $4, 'owner', 'Workspace Owner', 'active')`,
+       VALUES ($1, $2, $3, $4, 'org_owner', 'Org Owner', 'active')`,
       [this._id('mem'), orgId, userId, defaultTeamId],
     );
-    await client.query(`UPDATE users SET role = 'owner' WHERE user_id = $1`, [userId]);
+    await client.query(`UPDATE users SET role = 'org_owner' WHERE user_id = $1`, [userId]);
 
     const orgRes = await client.query(`SELECT * FROM organizations WHERE org_id = $1`, [orgId]);
-    return { org: orgRes.rows[0], role: 'owner', teamId: defaultTeamId };
+    return { org: orgRes.rows[0], role: 'org_owner', teamId: defaultTeamId };
   }
 
   async signup({ name, email, password, orgName, inviteToken = null, industry = 'General', currency = 'USD', deviceLabel = null, userAgent = null, ipAddress = null }) {
@@ -420,7 +420,7 @@ export class AuthService {
         message: `Welcome to ${org.name}. Confirm your email using token ${verifyToken}.`,
       });
 
-      const userRow = { user_id: userId, id: userId, name: cleanName, email: cleanEmail, role, org_id: org.org_id, team_id: teamId, email_verified: false };
+      const userRow = { user_id: userId, id: userId, name: cleanName, email: cleanEmail, role, org_id: org.org_id, team_id: teamId, assigned_client_ids: [], email_verified: false };
       const tokens = await this._issueTokenPair(client, { user: userRow, activeOrg: org, role, teamId, deviceLabel, userAgent, ipAddress });
       const memberships = await this.getUserMemberships(client, userId);
 
@@ -770,9 +770,9 @@ export class AuthService {
         `SELECT m.org_id, o.name
          FROM org_memberships m
          JOIN organizations o ON m.org_id = o.org_id
-         WHERE m.user_id = $1 AND m.role = 'owner' AND m.status = 'active'
+         WHERE m.user_id = $1 AND m.role IN ('org_owner', 'owner') AND m.status = 'active'
            AND (SELECT COUNT(*) FROM org_memberships om2 WHERE om2.org_id = m.org_id AND om2.status = 'active' AND om2.user_id != $1) > 0
-           AND (SELECT COUNT(*) FROM org_memberships om3 WHERE om3.org_id = m.org_id AND om3.role = 'owner' AND om3.status = 'active' AND om3.user_id != $1) = 0`,
+           AND (SELECT COUNT(*) FROM org_memberships om3 WHERE om3.org_id = m.org_id AND om3.role IN ('org_owner', 'owner') AND om3.status = 'active' AND om3.user_id != $1) = 0`,
         [userId],
       );
       if (soleOwnerRes.rows.length > 0) {
@@ -831,6 +831,9 @@ export class AuthService {
           role: activeMem.role,
           org_id: activeMem.org_id,
           team_id: activeMem.team_id,
+          title: activeMem.title || null,
+          reports_to_user_id: activeMem.reports_to_user_id || null,
+          assigned_client_ids: activeMem.assigned_client_ids || [],
           email_verified: Boolean(user.email_verified),
         },
         orgId: activeMem.org_id,
@@ -841,7 +844,7 @@ export class AuthService {
     if (allowDemoHeaderFallback) {
       const demoId = req.headers['x-user-id'] || 'usr-marketer-1';
       const userRes = await this.db.query(
-        `SELECT u.user_id, u.name, u.email, u.role, u.email_verified, m.org_id, m.team_id, m.role as mem_role
+        `SELECT u.user_id, u.name, u.email, u.role, u.email_verified, m.org_id, m.team_id, m.role as mem_role, m.title, m.reports_to_user_id, m.assigned_client_ids
          FROM users u
          LEFT JOIN org_memberships m ON u.user_id = m.user_id AND m.status = 'active'
          WHERE u.user_id = $1 AND u.status = 'active'
@@ -861,6 +864,9 @@ export class AuthService {
             role: row.mem_role || row.role,
             org_id: orgId,
             team_id: row.team_id || null,
+            title: row.title || null,
+            reports_to_user_id: row.reports_to_user_id || null,
+            assigned_client_ids: row.assigned_client_ids || [],
             email_verified: Boolean(row.email_verified),
           },
           orgId,
