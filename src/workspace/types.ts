@@ -117,23 +117,73 @@ export interface OutboxEventItem {
 export interface DiagnosticLogItem {
   log_id: string;
   event_type: string;
-  outcome: 'SUCCESS' | 'FAILURE' | 'WARNING' | string;
+  outcome: 'SUCCESS' | 'FAILURE' | 'WARNING' | 'INFO' | string;
   correlation_id?: string;
   campaign_id?: string;
   error_category?: string;
-  message: string;
-  occurred_at: string;
+  message?: string;
+  details?: string;
+  occurred_at?: string;
+  recorded_at?: string;
 }
 
 export interface DiscussionMessage {
   message_id: string;
   campaign_id: string;
   version_id?: string;
+  version_no?: number;
+  parent_message_id?: string;
+  is_internal_only?: boolean;
   author_id: string;
   author_name?: string;
   author_role?: string;
   content: string;
   created_at: string;
+}
+
+export interface OfflineSyncItem {
+  queue_id: string;
+  action_type: 'UPDATE_CAMPAIGN' | 'CREATE_CAMPAIGN' | 'SUBMIT_CAMPAIGN' | 'RECORD_DECISION' | 'POST_DISCUSSION';
+  title: string;
+  campaign_id?: string;
+  idempotency_key: string;
+  expected_version?: number;
+  payload: Record<string, unknown>;
+  status: 'PENDING' | 'SYNCED' | 'CONFLICT';
+  attempts: number;
+  error_message?: string;
+  server_response?: Record<string, unknown>;
+  created_at: string;
+  synced_at?: string;
+}
+
+export interface SpendGuardrailState {
+  isPaused: boolean;
+  cpaCeiling: number;
+  activeCpa: number;
+  overrideHistory: Array<{
+    id: string;
+    action: 'PAUSED' | 'RESUMED' | 'CEILING_UPDATED';
+    actorName: string;
+    reason: string;
+    occurredAt: string;
+  }>;
+}
+
+export interface WorkspacePreferences {
+  themePreset: 'default' | 'gesso' | 'chiaroscuro' | 'neoplastic';
+  emailDigest: boolean;
+  decisionAlerts: boolean;
+  collisionAlerts: boolean;
+  compactDensity: boolean;
+  spendCeilingUsd: number;
+}
+
+export interface CollaboratorOption {
+  id: string;
+  name: string;
+  role: string;
+  email?: string;
 }
 
 export interface ChannelBreakdownItem {
@@ -166,11 +216,13 @@ export interface AnalyticsPayload {
 
 export interface TestCaseResult {
   id: string;
-  category: string;
+  category?: string;
+  qa?: string;
   name: string;
   passed: boolean;
-  durationMs: number;
-  note: string;
+  durationMs?: number;
+  note?: string;
+  details?: string;
 }
 
 export interface TestReport {

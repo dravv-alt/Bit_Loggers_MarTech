@@ -63,7 +63,7 @@ export const ALLOWED_NEXT_STAGES: Record<CampaignStage, CampaignStage[]> = {
   Submitted: ['Approved', 'ChangesRequested', 'Rejected', 'Draft'],
   ChangesRequested: ['Submitted', 'Draft'],
   Approved: ['Scheduled', 'Draft'],
-  Scheduled: ['Scheduled', 'Completed', 'Draft'],
+  Scheduled: ['Scheduled', 'Approved', 'Completed', 'Draft'],
   Rejected: ['Draft'],
   Completed: [],
 };

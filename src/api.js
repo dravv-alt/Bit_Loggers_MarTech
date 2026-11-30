@@ -56,6 +56,7 @@ export const api = {
   requestChanges: (id, data, user) => apiRequest(`/api/campaigns/${id}/request-changes`, { method: 'POST', body: data, user }),
   rejectCampaign: (id, data, user) => apiRequest(`/api/campaigns/${id}/reject`, { method: 'POST', body: data, user }),
   scheduleCampaign: (id, data, user) => apiRequest(`/api/campaigns/${id}/schedule`, { method: 'POST', body: data, user }),
+  unscheduleCampaign: (id, user) => apiRequest(`/api/campaigns/${id}/schedule`, { method: 'DELETE', user }),
   getVersions: (id, user) => apiRequest(`/api/campaigns/${id}/versions`, { user }),
   getDecisions: (id, user) => apiRequest(`/api/campaigns/${id}/decisions`, { user }),
   getDiscussions: (id, user) => apiRequest(`/api/campaigns/${id}/discussions`, { user }),

@@ -1,4 +1,4 @@
-import { api } from '../api.js';
+import { api, apiRequest } from '../api.js';
 import {
   canCreateCampaign,
   evaluateCampaignCapabilities,
@@ -13,12 +13,16 @@ import type {
   AuditEventItem,
   Campaign,
   CampaignVersion,
+  CollaboratorOption,
   DiagnosticLogItem,
   DiscussionMessage,
+  OfflineSyncItem,
   OutboxEventItem,
   ScheduleEvent,
+  SpendGuardrailState,
   TestReport,
   WorkspaceNotification,
+  WorkspacePreferences,
   WorkspaceUser,
 } from './types';
 
@@ -295,7 +299,7 @@ function buildInitialStore() {
       version_no: 2,
       title: 'Summer Solar Flash Sale',
       channel: 'Social',
-      status: 'Scheduled',
+      status: 'ACTIVE',
       starts_at: iso(1 * day),
       ends_at: iso(9 * day),
     },
@@ -306,7 +310,7 @@ function buildInitialStore() {
       version_no: 1,
       title: 'Enterprise Search Core Window',
       channel: 'Search',
-      status: 'Scheduled',
+      status: 'ACTIVE',
       starts_at: iso(4 * day),
       ends_at: iso(14 * day),
     },
@@ -475,6 +479,28 @@ function buildInitialStore() {
     ],
   };
 
+  const initialPreferences: WorkspacePreferences = {
+    themePreset: 'default',
+    emailDigest: true,
+    decisionAlerts: true,
+    collisionAlerts: true,
+    compactDensity: false,
+    spendCeilingUsd: 25,
+  };
+
+  let savedPrefs = initialPreferences;
+  let savedQueue: OfflineSyncItem[] = [];
+  if (typeof window !== 'undefined') {
+    try {
+      const rawPrefs = window.localStorage.getItem('cg_v3_preferences');
+      if (rawPrefs) savedPrefs = { ...initialPreferences, ...JSON.parse(rawPrefs) };
+      const rawQueue = window.localStorage.getItem('cg_v3_sync_queue');
+      if (rawQueue) savedQueue = JSON.parse(rawQueue);
+    } catch {
+      // ignore storage failure
+    }
+  }
+
   return {
     users: DEFAULT_USERS,
     campaigns,
@@ -486,11 +512,38 @@ function buildInitialStore() {
     discussions,
     isEmailFailing: false,
     isGeminiFailing: false,
+    isOfflineSimulated: false,
     usingOfflineFallback: false,
+    syncQueue: savedQueue,
+    spendGuardrail: {
+      isPaused: false,
+      cpaCeiling: savedPrefs.spendCeilingUsd || 25,
+      activeCpa: 22.8,
+      overrideHistory: [
+        {
+          id: 'sg-init-1',
+          action: 'CEILING_UPDATED',
+          actorName: 'Marcus Vance',
+          reason: 'Set Q4 enterprise blended CPA ceiling to $25.00 before holiday scaling.',
+          occurredAt: iso(-16 * 3600000),
+        },
+      ],
+    } as SpendGuardrailState,
+    preferences: savedPrefs,
   };
 }
 
 const store = buildInitialStore();
+
+function persistSyncAndPrefs() {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem('cg_v3_preferences', JSON.stringify(store.preferences));
+    window.localStorage.setItem('cg_v3_sync_queue', JSON.stringify(store.syncQueue));
+  } catch {
+    // ignore
+  }
+}
 
 function pushLocalEvent(opts: {
   campaignId?: string;
@@ -891,7 +944,12 @@ export const workspaceApi = {
 
     const prevState = camp.status;
     camp.status = 'Scheduled';
+    camp.channel = payload.channel;
+    if (camp.current_version) camp.current_version.channel = payload.channel;
     camp.updated_at = new Date().toISOString();
+    store.calendar = store.calendar.map((ev) =>
+      ev.campaign_id === id && isScheduleActive(ev) ? { ...ev, status: 'CANCELLED' } : ev,
+    );
     store.calendar.unshift({
       schedule_id: `sch-${Date.now() % 10000}`,
       campaign_id: id,
@@ -912,6 +970,43 @@ export const workspaceApi = {
       summary: `Scheduled ${camp.title} on ${payload.channel} lane.`,
       notifTitle: `${camp.title} flight confirmed`,
       notifMessage: `Locked on ${payload.channel} (${payload.starts_at.slice(0, 10)} → ${payload.ends_at.slice(0, 10)}).`,
+      priority: 'low',
+    });
+  },
+
+  async unscheduleCampaign(id: string, user: WorkspaceUser): Promise<void> {
+    try {
+      await api.unscheduleCampaign(id, user);
+      return;
+    } catch (err: unknown) {
+      const status = (err as { status?: number })?.status;
+      if (status && status < 500 && status !== 401) throw err;
+      store.usingOfflineFallback = true;
+    }
+
+    const camp = store.campaigns.find((c) => c.campaign_id === id);
+    if (!camp) throw new Error('Campaign not found');
+    const role = user.role.trim().toLowerCase();
+    if (role !== 'admin' && camp.owner_id !== user.id) {
+      throw new Error('Only the campaign owner or an administrator can release this flight window.');
+    }
+    const prevState = camp.status;
+    store.calendar = store.calendar.map((ev) =>
+      ev.campaign_id === id && isScheduleActive(ev) ? { ...ev, status: 'CANCELLED' } : ev,
+    );
+    if (normalizeCampaignStage(camp.status) === 'Scheduled') {
+      camp.status = 'Approved';
+      camp.updated_at = new Date().toISOString();
+    }
+    pushLocalEvent({
+      campaignId: id,
+      actor: user,
+      eventType: 'CAMPAIGN_UNSCHEDULED',
+      previousState: prevState,
+      newState: camp.status,
+      summary: `Released calendar window for ${camp.title}.`,
+      notifTitle: `${camp.title} unscheduled`,
+      notifMessage: `${user.name} released the active calendar slot and returned the brief to Approved.`,
       priority: 'low',
     });
   },
@@ -965,6 +1060,24 @@ export const workspaceApi = {
     }
   },
 
+  async getCollaborators(id: string, user: WorkspaceUser): Promise<CollaboratorOption[]> {
+    try {
+      const res = await (apiRequest as (e: string, o?: Record<string, unknown>) => Promise<any>)(
+        `/api/campaigns/${id}/collaborators`,
+        { user },
+      );
+      if (Array.isArray(res?.collaborators)) return res.collaborators;
+    } catch {
+      // fallback to workspace users
+    }
+    return store.users.map((u) => ({
+      id: u.id,
+      name: u.name,
+      role: u.role,
+      email: u.email,
+    }));
+  },
+
   async getDiscussions(id: string, user: WorkspaceUser): Promise<DiscussionMessage[]> {
     try {
       const res = await api.getDiscussions(id, user);
@@ -975,23 +1088,44 @@ export const workspaceApi = {
     return store.discussions[id] || [];
   },
 
-  async postDiscussion(id: string, content: string, user: WorkspaceUser): Promise<void> {
+  async postDiscussion(
+    id: string,
+    input:
+      | string
+      | {
+          content: string;
+          parent_message_id?: string;
+          version_id?: string;
+          version_no?: number;
+          is_internal_only?: boolean;
+        },
+    user: WorkspaceUser,
+  ): Promise<void> {
+    const body =
+      typeof input === 'string'
+        ? { content: input }
+        : input;
     try {
-      await api.postDiscussion(id, { content }, user);
+      if (store.isOfflineSimulated) throw new Error('Simulated offline');
+      await api.postDiscussion(id, body, user);
       return;
     } catch {
       const list = store.discussions[id] || [];
       list.push({
         message_id: `msg-${Date.now() % 100000}`,
         campaign_id: id,
+        version_id: body.version_id,
+        version_no: body.version_no,
+        parent_message_id: body.parent_message_id,
+        is_internal_only: Boolean(body.is_internal_only),
         author_id: user.id,
         author_name: user.name,
         author_role: user.role,
-        content,
+        content: body.content,
         created_at: new Date().toISOString(),
       });
       store.discussions[id] = list;
-      if (content.includes('@')) {
+      if (body.content.includes('@')) {
         const camp = store.campaigns.find((c) => c.campaign_id === id);
         pushLocalEvent({
           campaignId: id,
@@ -999,7 +1133,7 @@ export const workspaceApi = {
           eventType: 'DISCUSSION_MENTION',
           summary: `${user.name} mentioned a teammate on ${camp?.title || id}.`,
           notifTitle: `Mention on ${camp?.title || 'campaign'}`,
-          notifMessage: `${user.name}: ${content}`,
+          notifMessage: `${user.name}: ${body.content}`,
           priority: 'high',
         });
       }
@@ -1052,32 +1186,64 @@ export const workspaceApi = {
   async getCalendar(user: WorkspaceUser): Promise<ScheduleEvent[]> {
     try {
       const res = await api.getCalendar(user);
-      if (Array.isArray(res?.events)) return res.events;
+      if (Array.isArray(res?.events)) {
+        return res.events.filter((ev: ScheduleEvent) => isScheduleActive(ev));
+      }
     } catch {
       // fallback
     }
-    return [...store.calendar];
+    return store.calendar.filter((ev) => isScheduleActive(ev));
   },
 
   async getAnalytics(channel: string, user: WorkspaceUser): Promise<AnalyticsPayload> {
     try {
-      const res = await api.getAnalytics(channel === 'All' ? '' : channel, user);
-      if (res?.summary?.kpis) return res;
+      if (!store.isOfflineSimulated) {
+        const res = await api.getAnalytics(channel === 'All' ? '' : channel, user);
+        if (res?.summary?.kpis) return res;
+      }
     } catch {
       // fallback
     }
 
-    const baseChannels: AnalyticsPayload['channelBreakdown'] = [
-      { channel: 'Search', count: 1, budget: 28000, roi: 5.5, conv: 4.8 },
-      { channel: 'Social', count: 1, budget: 24500, roi: 5.1, conv: 4.6 },
-      { channel: 'Email', count: 1, budget: 22000, roi: 5.1, conv: 5.2 },
-      { channel: 'Display', count: 1, budget: 15000, roi: 2.4, conv: 2.1 },
+    const channelMap = new Map<string, { channel: string; count: number; budget: number; roiSum: number; convSum: number }>();
+    const baselineChannels: Array<{ channel: string; count: number; budget: number; roi: number; conv: number }> = [
+      { channel: 'Search', count: 0, budget: 0, roi: 5.5, conv: 4.8 },
+      { channel: 'Social', count: 0, budget: 0, roi: 5.1, conv: 4.6 },
+      { channel: 'Email', count: 0, budget: 0, roi: 5.1, conv: 5.2 },
+      { channel: 'Display', count: 0, budget: 0, roi: 2.9, conv: 2.4 },
+      { channel: 'Video', count: 0, budget: 14500, roi: 4.4, conv: 3.9 },
+      { channel: 'Influencer', count: 0, budget: 11200, roi: 4.9, conv: 4.3 },
     ];
+    for (const b of baselineChannels) {
+      channelMap.set(b.channel, { channel: b.channel, count: b.count, budget: b.budget, roiSum: 0, convSum: 0 });
+    }
+    for (const c of store.campaigns) {
+      const ch = c.current_version?.channel || c.channel || 'Social';
+      const entry = channelMap.get(ch) || { channel: ch, count: 0, budget: 0, roiSum: 0, convSum: 0 };
+      entry.count += 1;
+      entry.budget += Number(c.current_version?.budget ?? c.budget ?? 0);
+      entry.roiSum += Number(c.current_version?.kpi_projected?.roi ?? 4.5);
+      entry.convSum += Number(c.current_version?.kpi_projected?.conversionRate ?? 4.2);
+      channelMap.set(ch, entry);
+    }
+
+    const baseChannels: AnalyticsPayload['channelBreakdown'] = Array.from(channelMap.values())
+      .map((entry) => {
+        const fallback = baselineChannels.find((b) => b.channel === entry.channel);
+        const budget = entry.budget || fallback?.budget || 12000;
+        const count = entry.count || 1;
+        const roi = entry.count ? Number((entry.roiSum / entry.count).toFixed(2)) : (fallback?.roi ?? 4.4);
+        const conv = entry.count ? Number((entry.convSum / entry.count).toFixed(2)) : (fallback?.conv ?? 4.0);
+        return { channel: entry.channel, count, budget, roi, conv };
+      })
+      .filter((row) => row.budget > 0);
+
     const filtered =
       channel && channel !== 'All'
         ? baseChannels.filter((c) => c.channel.toLowerCase() === channel.toLowerCase())
         : baseChannels;
-    const scale = filtered.reduce((sum, c) => sum + c.budget, 0) / 89500 || 0.25;
+    const totalBudget = filtered.reduce((sum, c) => sum + c.budget, 0);
+    const scale = totalBudget / 95000 || 0.25;
     const avgRoi = filtered.length
       ? Number((filtered.reduce((s, c) => s + c.roi, 0) / filtered.length).toFixed(2))
       : 4.5;
@@ -1105,7 +1271,7 @@ export const workspaceApi = {
           conversionRate: { projected: avgConv, actual: Number((avgConv * 1.11).toFixed(2)) },
           ctr: { projected: 4.8, actual: 5.4 },
           roi: { projected: avgRoi, actual: Number((avgRoi * 1.09).toFixed(2)) },
-          cpa: { projected: 26.5, actual: 22.8 },
+          cpa: { projected: 26.5, actual: store.spendGuardrail.activeCpa || 22.8 },
           aov: { projected: 148.0, actual: 162.5 },
         },
       },
@@ -1114,14 +1280,18 @@ export const workspaceApi = {
     };
   },
 
-  async getAudit(user: WorkspaceUser): Promise<AuditEventItem[]> {
+  async getAudit(user: WorkspaceUser, campaignId?: string | null): Promise<AuditEventItem[]> {
     try {
-      const res = await api.getAudit(null, user);
-      if (Array.isArray(res?.audit)) return res.audit;
+      if (!store.isOfflineSimulated) {
+        const res = await api.getAudit(campaignId || null, user);
+        if (Array.isArray(res?.audit)) return res.audit;
+      }
     } catch {
       // fallback
     }
-    return [...store.audit];
+    return campaignId
+      ? store.audit.filter((a) => a.campaign_id === campaignId)
+      : [...store.audit];
   },
 
   async getOutbox(
@@ -1179,20 +1349,37 @@ export const workspaceApi = {
     }
   },
 
-  async getDiagnostics(user: WorkspaceUser): Promise<DiagnosticLogItem[]> {
+  async getDiagnostics(
+    user: WorkspaceUser,
+    params: Record<string, string> = {},
+  ): Promise<DiagnosticLogItem[]> {
     try {
-      const res = await api.getDiagnostics(user);
-      if (Array.isArray(res?.logs)) return res.logs;
+      if (!store.isOfflineSimulated) {
+        const res = await api.getDiagnostics(user, params);
+        if (Array.isArray(res?.logs)) {
+          return res.logs.map((d: DiagnosticLogItem) => ({
+            ...d,
+            message: d.message || d.details || '',
+            occurred_at: d.occurred_at || d.recorded_at || new Date().toISOString(),
+          }));
+        }
+      }
     } catch {
       // fallback
     }
-    return [...store.diagnostics];
+    const list = [...store.diagnostics];
+    if (params.event_type && params.event_type !== 'ALL') {
+      return list.filter((item) => item.event_type === params.event_type);
+    }
+    return list;
   },
 
   async runTests(user: WorkspaceUser): Promise<TestReport> {
     try {
-      const res = await api.runTests(user);
-      if (Array.isArray(res?.results)) return res;
+      if (!store.isOfflineSimulated) {
+        const res = await api.runTests(user);
+        if (Array.isArray(res?.results)) return res;
+      }
     } catch {
       // fallback to live in-browser state-machine verification
     }
@@ -1219,9 +1406,22 @@ export const workspaceApi = {
     input: { prompt: string; title?: string; channel?: string; budget?: number },
     user: WorkspaceUser,
   ) {
+    if (store.isGeminiFailing) {
+      store.diagnostics.unshift({
+        log_id: `diag-${Date.now() % 100000}`,
+        event_type: 'AI_REQUEST_FAILED',
+        outcome: 'FAILURE',
+        correlation_id: `ai-err-${Date.now().toString(16).slice(-4)}`,
+        message: 'Gemini draft blocked: simulated AI service outage is active.',
+        occurred_at: new Date().toISOString(),
+      });
+      throw new Error('Gemini AI Assistant is currently in simulated outage mode. Disable outage simulation in Governance or Settings to resume.');
+    }
     try {
-      const res = await api.draftAI(input, user);
-      if (res?.objective) return res;
+      if (!store.isOfflineSimulated) {
+        const res = await api.draftAI(input, user);
+        if (res?.objective) return res;
+      }
     } catch {
       await new Promise((r) => setTimeout(r, 950));
     }
@@ -1238,6 +1438,335 @@ export const workspaceApi = {
       kpi_projected: { conversionRate: 4.5, ctr: 5.2, roi: 4.9, cpa: 23.0, aov: 155.0 },
       ai_summary: `Synthesized compliant brief targeting ${(bud * 4.9).toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 })} projected return.`,
     };
+  },
+
+  async summarizeWithAI(
+    data: { title: string; channel: string; budget: number; objective: string; target_audience: string },
+    user: WorkspaceUser,
+  ): Promise<string> {
+    if (store.isGeminiFailing) {
+      throw new Error('Gemini summarizer unavailable while AI outage simulation is enabled.');
+    }
+    try {
+      if (!store.isOfflineSimulated) {
+        const res = await api.summarizeAI(data, user);
+        if (res?.summary) return String(res.summary);
+      }
+    } catch {
+      await new Promise((r) => setTimeout(r, 550));
+    }
+    return `Executive brief for ${data.title} (${data.channel}): commits ${formatMoney(data.budget)} toward "${data.target_audience.slice(0, 72)}" with policy-gated review and collision-safe flighting.`;
+  },
+
+  getSimulationFlags() {
+    return {
+      isEmailFailing: store.isEmailFailing,
+      isGeminiFailing: store.isGeminiFailing,
+      isOfflineSimulated: store.isOfflineSimulated,
+      pendingSyncCount: store.syncQueue.filter((q) => q.status === 'PENDING').length,
+    };
+  },
+
+  async toggleGeminiFailure(failing: boolean, user: WorkspaceUser): Promise<boolean> {
+    store.isGeminiFailing = failing;
+    try {
+      const res = await api.toggleGeminiFailure(failing, user);
+      if (typeof res?.isGeminiFailing === 'boolean') store.isGeminiFailing = res.isGeminiFailing;
+    } catch {
+      // keep local state
+    }
+    store.diagnostics.unshift({
+      log_id: `diag-${Date.now() % 100000}`,
+      event_type: failing ? 'AI_REQUEST_FAILED' : 'AI_SERVICE_RESTORED',
+      outcome: failing ? 'WARNING' : 'SUCCESS',
+      correlation_id: `ai-sim-${Date.now().toString(16).slice(-4)}`,
+      message: failing
+        ? `${user.name} activated Gemini AI outage simulation.`
+        : `${user.name} restored Gemini AI brief generation.`,
+      occurred_at: new Date().toISOString(),
+    });
+    return store.isGeminiFailing;
+  },
+
+  async createTestOutboxEvent(user: WorkspaceUser): Promise<void> {
+    try {
+      if (!store.isOfflineSimulated) {
+        await (apiRequest as (e: string, o?: Record<string, unknown>) => Promise<any>)(
+          '/api/outbox/test-event',
+          { method: 'POST', user },
+        );
+        return;
+      }
+    } catch {
+      // fallback
+    }
+    store.outbox.unshift({
+      event_id: `obx-test-${Date.now() % 100000}`,
+      event_type: 'TEST_DISPATCH_ALERT',
+      status: store.isEmailFailing ? 'FAILED' : 'PENDING',
+      attempts: store.isEmailFailing ? 1 : 0,
+      max_attempts: 3,
+      error_log: store.isEmailFailing ? 'EmailProviderGatewayTimeout: Simulated SMTP outage' : null,
+      next_retry_at: store.isEmailFailing ? new Date(Date.now() + 30000).toISOString() : undefined,
+      created_at: new Date().toISOString(),
+      payload: { actor: user.name, channel: 'email', priority: 'high' },
+    });
+  },
+
+  async resetOutbox(user: WorkspaceUser): Promise<void> {
+    try {
+      if (!store.isOfflineSimulated) {
+        await (apiRequest as (e: string, o?: Record<string, unknown>) => Promise<any>)(
+          '/api/outbox/reset',
+          { method: 'POST', user },
+        );
+        return;
+      }
+    } catch {
+      // fallback
+    }
+    store.outbox = [];
+  },
+
+  async seedWorkspace(user: WorkspaceUser): Promise<void> {
+    try {
+      if (!store.isOfflineSimulated) {
+        await api.seedData(user);
+        return;
+      }
+    } catch {
+      // fallback
+    }
+    const fresh = buildInitialStore();
+    store.campaigns = fresh.campaigns;
+    store.calendar = fresh.calendar;
+    store.notifications = fresh.notifications;
+    store.audit = fresh.audit;
+    store.outbox = fresh.outbox;
+    store.diagnostics = fresh.diagnostics;
+    store.discussions = fresh.discussions;
+  },
+
+  async seedCalendarFlights(user: WorkspaceUser): Promise<number> {
+    try {
+      if (!store.isOfflineSimulated) {
+        const res = await (apiRequest as (e: string, o?: Record<string, unknown>) => Promise<any>)(
+          '/api/seed/calendar',
+          { method: 'POST', user },
+        );
+        if (typeof res?.seeded === 'number') return res.seeded;
+        return 1;
+      }
+    } catch {
+      // fallback adds a realistic pair incl. a deliberate conflict candidate so planners can test Shift to clear
+    }
+    const nowDay = new Date();
+    const dayIso = (offset: number) => new Date(nowDay.getTime() + offset * 86400000).toISOString();
+    const extra: ScheduleEvent = {
+      schedule_id: `sch-demo-${Date.now() % 10000}`,
+      campaign_id: 'camp-02',
+      version_id: 'ver-02-2',
+      version_no: 2,
+      title: 'Winter Partner Enablement (Demo Slot)',
+      channel: 'Social',
+      status: 'ACTIVE',
+      starts_at: dayIso(3),
+      ends_at: dayIso(9),
+    };
+    store.calendar.unshift(extra);
+    pushLocalEvent({
+      campaignId: 'camp-02',
+      actor: user,
+      eventType: 'CALENDAR_SEEDED',
+      summary: `${user.name} seeded a sample flight slot on Social lane for collision rehearsal.`,
+    });
+    return 1;
+  },
+
+  getSpendGuardrail(): SpendGuardrailState {
+    return { ...store.spendGuardrail, overrideHistory: [...store.spendGuardrail.overrideHistory] };
+  },
+
+  updateSpendGuardrail(
+    patch: { isPaused?: boolean; cpaCeiling?: number; reason: string },
+    user: WorkspaceUser,
+  ): SpendGuardrailState {
+    const prevPaused = store.spendGuardrail.isPaused;
+    const nextPaused = patch.isPaused ?? prevPaused;
+    const nextCeiling = patch.cpaCeiling ?? store.spendGuardrail.cpaCeiling;
+    const action: 'PAUSED' | 'RESUMED' | 'CEILING_UPDATED' =
+      nextPaused !== prevPaused ? (nextPaused ? 'PAUSED' : 'RESUMED') : 'CEILING_UPDATED';
+
+    store.spendGuardrail = {
+      ...store.spendGuardrail,
+      isPaused: nextPaused,
+      cpaCeiling: nextCeiling,
+      overrideHistory: [
+        {
+          id: `sg-${Date.now() % 100000}`,
+          action,
+          actorName: user.name,
+          reason: patch.reason.trim(),
+          occurredAt: new Date().toISOString(),
+        },
+        ...store.spendGuardrail.overrideHistory,
+      ],
+    };
+
+    store.preferences = { ...store.preferences, spendCeilingUsd: nextCeiling };
+    persistSyncAndPrefs();
+
+    pushLocalEvent({
+      actor: user,
+      eventType:
+        action === 'PAUSED'
+          ? 'DELIVERY_PAUSED'
+          : action === 'RESUMED'
+            ? 'DELIVERY_RESUMED'
+            : 'CPA_CEILING_UPDATED',
+      summary: `${user.name} ${action === 'PAUSED' ? 'paused ad spend delivery' : action === 'RESUMED' ? 'resumed ad spend delivery' : `set CPA ceiling to $${nextCeiling}`}.`,
+      details: patch.reason.trim(),
+      notifTitle:
+        action === 'PAUSED'
+          ? 'Spend guardrail paused delivery'
+          : action === 'RESUMED'
+            ? 'Spend delivery resumed'
+            : 'CPA ceiling updated',
+      notifMessage: `${user.name}: ${patch.reason.trim()}`,
+      priority: action === 'PAUSED' ? 'high' : 'medium',
+    });
+
+    return this.getSpendGuardrail();
+  },
+
+  getSyncQueue(): OfflineSyncItem[] {
+    return [...store.syncQueue];
+  },
+
+  setOfflineMode(enabled: boolean, user: WorkspaceUser): boolean {
+    store.isOfflineSimulated = enabled;
+    store.diagnostics.unshift({
+      log_id: `diag-${Date.now() % 100000}`,
+      event_type: enabled ? 'OFFLINE_MODE_ENABLED' : 'OFFLINE_MODE_DISABLED',
+      outcome: enabled ? 'WARNING' : 'SUCCESS',
+      correlation_id: `sync-${Date.now().toString(16).slice(-4)}`,
+      message: enabled
+        ? `${user.name} enabled offline queue simulation.`
+        : `${user.name} restored online transport.`,
+      occurred_at: new Date().toISOString(),
+    });
+    return store.isOfflineSimulated;
+  },
+
+  enqueueSyncAction(
+    item: Omit<OfflineSyncItem, 'queue_id' | 'status' | 'attempts' | 'created_at'>,
+  ): OfflineSyncItem {
+    const entry: OfflineSyncItem = {
+      ...item,
+      queue_id: `sync-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+      status: 'PENDING',
+      attempts: 0,
+      created_at: new Date().toISOString(),
+    };
+    store.syncQueue = [entry, ...store.syncQueue];
+    persistSyncAndPrefs();
+    return entry;
+  },
+
+  async drainSyncQueue(user: WorkspaceUser): Promise<{ synced: number; conflicts: number }> {
+    let synced = 0;
+    let conflicts = 0;
+    const next: OfflineSyncItem[] = [];
+    for (const item of store.syncQueue) {
+      if (item.status === 'SYNCED') {
+        next.push(item);
+        continue;
+      }
+      try {
+        if (!store.isOfflineSimulated) {
+          await (apiRequest as (e: string, o?: Record<string, unknown>) => Promise<any>)(
+            '/api/sync/queue',
+            {
+              method: 'POST',
+              body: { action: item.action_type, idempotency_key: item.idempotency_key, payload: item.payload },
+              user,
+              idempotencyKey: item.idempotency_key,
+            },
+          );
+        }
+        if (item.action_type === 'UPDATE_CAMPAIGN' && item.campaign_id) {
+          await this.updateCampaign(
+            item.campaign_id,
+            item.payload as {
+              title: string;
+              channel: string;
+              budget: number;
+              objective: string;
+              target_audience: string;
+              kpi_projected: CampaignVersion['kpi_projected'];
+              ai_summary?: string;
+            },
+            user,
+            item.expected_version,
+          );
+        } else if (item.action_type === 'CREATE_CAMPAIGN') {
+          await this.createCampaign(
+            item.payload as {
+              title: string;
+              channel: string;
+              budget: number;
+              objective: string;
+              target_audience: string;
+              kpi_projected: CampaignVersion['kpi_projected'];
+              ai_summary?: string;
+            },
+            user,
+          );
+        }
+        synced += 1;
+        next.push({
+          ...item,
+          status: 'SYNCED',
+          attempts: item.attempts + 1,
+          synced_at: new Date().toISOString(),
+          server_response: { replayed: true, idempotency_key: item.idempotency_key, status: 'APPLIED' },
+        });
+      } catch (err: unknown) {
+        conflicts += 1;
+        next.push({
+          ...item,
+          status: 'CONFLICT',
+          attempts: item.attempts + 1,
+          error_message: (err as Error).message,
+        });
+      }
+    }
+    store.syncQueue = next;
+    persistSyncAndPrefs();
+    return { synced, conflicts };
+  },
+
+  clearSyncedQueue(): void {
+    store.syncQueue = store.syncQueue.filter((item) => item.status !== 'SYNCED');
+    persistSyncAndPrefs();
+  },
+
+  removeSyncItem(queueId: string): void {
+    store.syncQueue = store.syncQueue.filter((item) => item.queue_id !== queueId);
+    persistSyncAndPrefs();
+  },
+
+  getPreferences(): WorkspacePreferences {
+    return { ...store.preferences };
+  },
+
+  updatePreferences(patch: Partial<WorkspacePreferences>): WorkspacePreferences {
+    store.preferences = { ...store.preferences, ...patch };
+    if (patch.spendCeilingUsd !== undefined) {
+      store.spendGuardrail = { ...store.spendGuardrail, cpaCeiling: patch.spendCeilingUsd };
+    }
+    persistSyncAndPrefs();
+    return { ...store.preferences };
   },
 };
 
