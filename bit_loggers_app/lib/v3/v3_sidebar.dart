@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../core/mobile_permission_manager.dart';
 import '../models/models.dart';
 import 'v3_components.dart';
 import 'v3_tokens.dart';
@@ -127,42 +128,68 @@ class _V3SidebarState extends State<V3Sidebar> {
           side: BorderSide(color: p.borderDefault, width: 1),
         ),
         title: Text('Workspace Settings', style: V3Tokens.title2(p)),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              'Switch interface generations or theme cleanly without losing backend state.',
-              style: V3Tokens.bodyRegular(p),
-            ),
-            const SizedBox(height: 16),
-            Text('Application edition', style: V3Tokens.caption(p)),
-            const SizedBox(height: 8),
-            V3VersionSwitcher(
-              activeVersion: widget.activeVersion,
-              onSelectVersion: (v) {
-                Navigator.pop(ctx);
-                widget.onCloseDrawer?.call();
-                widget.onSwitchVersion(v);
-              },
-              palette: p,
-            ),
-            const SizedBox(height: 16),
-            Text('Appearance', style: V3Tokens.caption(p)),
-            const SizedBox(height: 8),
-            V3SegmentedControl<bool>(
-              palette: p,
-              selected: widget.isDark,
-              options: const [
-                V3SegmentedOption(id: false, label: 'Light mode', icon: Icons.wb_sunny_outlined),
-                V3SegmentedOption(id: true, label: 'Dark mode', icon: Icons.nightlight_round),
-              ],
-              onSelect: (dark) {
-                widget.onToggleDark(dark);
-                Navigator.pop(ctx);
-              },
-            ),
-          ],
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Switch interface generations or theme cleanly without losing backend state.',
+                style: V3Tokens.bodyRegular(p),
+              ),
+              const SizedBox(height: 16),
+              Text('Application edition', style: V3Tokens.caption(p)),
+              const SizedBox(height: 8),
+              V3VersionSwitcher(
+                activeVersion: widget.activeVersion,
+                onSelectVersion: (v) {
+                  Navigator.pop(ctx);
+                  widget.onCloseDrawer?.call();
+                  widget.onSwitchVersion(v);
+                },
+                palette: p,
+              ),
+              const SizedBox(height: 16),
+              Text('Appearance', style: V3Tokens.caption(p)),
+              const SizedBox(height: 8),
+              V3SegmentedControl<bool>(
+                palette: p,
+                selected: widget.isDark,
+                options: const [
+                  V3SegmentedOption(id: false, label: 'Light mode', icon: Icons.wb_sunny_outlined),
+                  V3SegmentedOption(id: true, label: 'Dark mode', icon: Icons.nightlight_round),
+                ],
+                onSelect: (dark) {
+                  widget.onToggleDark(dark);
+                  Navigator.pop(ctx);
+                },
+              ),
+              const SizedBox(height: 16),
+              Text('Device permissions', style: V3Tokens.caption(p)),
+              const SizedBox(height: 8),
+              AnimatedBuilder(
+                animation: MobilePermissionManager.instance,
+                builder: (_, __) {
+                  final pm = MobilePermissionManager.instance;
+                  return Container(
+                    decoration: BoxDecoration(
+                      color: p.bgSecondary,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: p.borderDefault),
+                    ),
+                    child: Column(
+                      children: [
+                        for (int i = 0; i < MobileCapability.values.length; i++) ...[
+                          if (i > 0) Divider(height: 1, thickness: 0.5, color: p.separator),
+                          _permissionRow(ctx, p, pm, MobileCapability.values[i]),
+                        ],
+                      ],
+                    ),
+                  );
+                },
+              ),
+            ],
+          ),
         ),
         actions: [
           TextButton(
@@ -170,6 +197,48 @@ class _V3SidebarState extends State<V3Sidebar> {
             child: Text('Close', style: TextStyle(color: p.accentText)),
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _permissionRow(
+    BuildContext dialogCtx,
+    V3Palette p,
+    MobilePermissionManager mgr,
+    MobileCapability cap,
+  ) {
+    final st = mgr.statusOf(cap);
+    final tone = st == PermissionGrantState.granted
+        ? 'lime'
+        : st == PermissionGrantState.limited
+            ? 'cyan'
+            : st == PermissionGrantState.permanentlyDenied
+                ? 'rose'
+                : 'neutral';
+    final chip = p.chipColors(tone);
+    return InkWell(
+      onTap: () => mgr.ensureCapability(dialogCtx, cap, p),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 44),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          child: Row(
+            children: [
+              Expanded(child: Text(cap.title, style: V3Tokens.bodyMedium(p))),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: chip.bg,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  st.label,
+                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: chip.fg),
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

@@ -1,5 +1,8 @@
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
+import '../core/app_lifecycle_manager.dart';
+import '../core/hardware_tactile_engine.dart';
+import '../core/mobile_permission_manager.dart';
 import '../models/models.dart';
 import '../services/api_service.dart';
 import 'v3_components.dart';
@@ -45,31 +48,118 @@ class _V3ProposalStudioModalState extends State<V3ProposalStudioModal> {
   String _aiSummary = '';
   bool _generatingAi = false;
   bool _saving = false;
+  bool _capturingMedia = false;
+  bool _listeningVoice = false;
   String? _validationError;
+  List<Map<String, dynamic>> _attachedCreatives = [];
 
   bool get _isEditing => widget.campaign != null;
+  String get _draftCheckpointKey => 'proposal_${widget.campaign?.campaignId ?? 'new'}';
 
   @override
   void initState() {
     super.initState();
     final c = widget.campaign;
     final ver = c?.currentVersion;
-    _channel = ver?.channel ?? 'Social';
+    final restored = AppLifecycleManager.instance.restoreDraft(_draftCheckpointKey);
+    _channel = (restored?['channel'] as String?) ?? ver?.channel ?? 'Social';
     _aiSummary = ver?.aiSummary ?? '';
     final kpi = ver?.kpiProjected;
 
-    _titleCtrl = TextEditingController(text: c?.title ?? '');
-    _budgetCtrl = TextEditingController(
-      text: ((ver?.budget ?? 18000)).round().toString(),
+    _attachedCreatives = (ver?.creatives ?? const [])
+        .whereType<Map>()
+        .map((e) => Map<String, dynamic>.from(e))
+        .toList();
+
+    _titleCtrl = TextEditingController(
+      text: (restored?['title'] as String?) ?? c?.title ?? '',
     );
-    _objectiveCtrl = TextEditingController(text: ver?.objective ?? '');
-    _audienceCtrl = TextEditingController(text: ver?.targetAudience ?? '');
-    _aiPromptCtrl = TextEditingController();
+    _budgetCtrl = TextEditingController(
+      text: (restored?['budget'] as String?) ??
+          ((ver?.budget ?? 18000)).round().toString(),
+    );
+    _objectiveCtrl = TextEditingController(
+      text: (restored?['objective'] as String?) ?? ver?.objective ?? '',
+    );
+    _audienceCtrl = TextEditingController(
+      text: (restored?['audience'] as String?) ?? ver?.targetAudience ?? '',
+    );
+    _aiPromptCtrl = TextEditingController(
+      text: (restored?['aiPrompt'] as String?) ?? '',
+    );
     _cvrCtrl = TextEditingController(text: (kpi?.conversionRate ?? 4.2).toString());
     _ctrCtrl = TextEditingController(text: (kpi?.ctr ?? 4.8).toString());
     _roiCtrl = TextEditingController(text: (kpi?.roi ?? 4.6).toString());
     _cpaCtrl = TextEditingController(text: (kpi?.cpa ?? 22.0).toString());
     _aovCtrl = TextEditingController(text: (kpi?.aov ?? 135.0).toString());
+
+    MobilePermissionManager.instance.refreshAll();
+  }
+
+  void _checkpointDraft() {
+    AppLifecycleManager.instance.checkpointDraft(_draftCheckpointKey, {
+      'title': _titleCtrl.text,
+      'budget': _budgetCtrl.text,
+      'channel': _channel,
+      'objective': _objectiveCtrl.text,
+      'audience': _audienceCtrl.text,
+      'aiPrompt': _aiPromptCtrl.text,
+    });
+  }
+
+  Future<void> _dictateAiPrompt() async {
+    if (_listeningVoice) return;
+    setState(() => _listeningVoice = true);
+    try {
+      final spoken = await MobilePermissionManager.instance.captureVoicePrompt(
+        context,
+        widget.palette,
+      );
+      if (!mounted || spoken == null || spoken.trim().isEmpty) return;
+      setState(() {
+        _aiPromptCtrl.text = spoken.trim();
+        _validationError = null;
+      });
+      _checkpointDraft();
+      widget.onNotify(
+        'Voice input transcribed',
+        'Review your spoken goal or tap Draft brief to synthesize targets.',
+        'success',
+      );
+    } finally {
+      if (mounted) setState(() => _listeningVoice = false);
+    }
+  }
+
+  Future<void> _attachMediaCreative({required bool useCamera}) async {
+    if (_capturingMedia) return;
+    setState(() => _capturingMedia = true);
+    try {
+      final captured = useCamera
+          ? await MobilePermissionManager.instance.captureFromCamera(context, widget.palette)
+          : await MobilePermissionManager.instance.pickFromGallery(context, widget.palette);
+      if (!mounted || captured == null) return;
+      setState(() {
+        _attachedCreatives.add({
+          'id': 'crt_${DateTime.now().millisecondsSinceEpoch}',
+          'source': captured.source,
+          'label': captured.label,
+          'asset_url': captured.assetPath,
+          'width': captured.width,
+          'height': captured.height,
+        });
+      });
+      final ramNote = captured.savedMemoryMb > 0
+          ? ' · downsampled (saved ${captured.savedMemoryMb.toStringAsFixed(1)} MB RAM)'
+          : '';
+      widget.onNotify(
+        'Creative attached',
+        '${captured.label} (${captured.width}×${captured.height}$ramNote)',
+        'success',
+      );
+    } finally {
+      if (mounted) setState(() => _capturingMedia = false);
+    }
   }
 
   @override
@@ -165,6 +255,7 @@ class _V3ProposalStudioModalState extends State<V3ProposalStudioModal> {
           'cpa': double.tryParse(_cpaCtrl.text) ?? 22.0,
           'aov': double.tryParse(_aovCtrl.text) ?? 135.0,
         },
+        if (_attachedCreatives.isNotEmpty) 'creatives': _attachedCreatives,
         if (_aiSummary.isNotEmpty) 'ai_summary': _aiSummary,
       };
 
@@ -175,6 +266,9 @@ class _V3ProposalStudioModalState extends State<V3ProposalStudioModal> {
               expectedVersion: widget.campaign!.currentVersion?.versionNo,
             )
           : await widget.api.createCampaign(payload);
+
+      AppLifecycleManager.instance.clearDraft(_draftCheckpointKey);
+      HardwareTactileEngine.instance.successBurst();
 
       if (submit) {
         await widget.api.submitCampaign(saved.campaignId);
@@ -285,6 +379,7 @@ class _V3ProposalStudioModalState extends State<V3ProposalStudioModal> {
                                 final isNarrow = constraints.maxWidth < 460;
                                 final promptField = TextField(
                                   controller: _aiPromptCtrl,
+                                  onChanged: (_) => _checkpointDraft(),
                                   style: V3Tokens.bodyMedium(p),
                                   decoration: InputDecoration(
                                     isDense: true,
@@ -302,6 +397,32 @@ class _V3ProposalStudioModalState extends State<V3ProposalStudioModal> {
                                     ),
                                   ),
                                 );
+                                final voiceBtn = Semantics(
+                                  button: true,
+                                  label: 'Dictate brief with voice',
+                                  child: InkWell(
+                                    onTap: (_listeningVoice || _generatingAi) ? null : _dictateAiPrompt,
+                                    borderRadius: BorderRadius.circular(10),
+                                    child: ConstrainedBox(
+                                      constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                                        decoration: BoxDecoration(
+                                          color: _listeningVoice ? p.accentBgSoft : p.bgPrimary,
+                                          borderRadius: BorderRadius.circular(10),
+                                          border: Border.all(
+                                            color: _listeningVoice ? p.accent500 : p.borderDefault,
+                                          ),
+                                        ),
+                                        child: Icon(
+                                          _listeningVoice ? Icons.graphic_eq_rounded : Icons.mic_none_rounded,
+                                          size: 18,
+                                          color: _listeningVoice ? p.accentText : p.iconSecondary,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                );
                                 final draftBtn = V3Button(
                                   label: _generatingAi ? 'Generating…' : 'Draft brief',
                                   icon: Icons.auto_awesome_outlined,
@@ -314,13 +435,22 @@ class _V3ProposalStudioModalState extends State<V3ProposalStudioModal> {
                                     children: [
                                       promptField,
                                       const SizedBox(height: 8),
-                                      Align(alignment: Alignment.centerRight, child: draftBtn),
+                                      Row(
+                                        mainAxisAlignment: MainAxisAlignment.end,
+                                        children: [
+                                          voiceBtn,
+                                          const SizedBox(width: 8),
+                                          draftBtn,
+                                        ],
+                                      ),
                                     ],
                                   );
                                 }
                                 return Row(
                                   children: [
                                     Expanded(child: promptField),
+                                    const SizedBox(width: 8),
+                                    voiceBtn,
                                     const SizedBox(width: 8),
                                     draftBtn,
                                   ],
@@ -487,6 +617,8 @@ class _V3ProposalStudioModalState extends State<V3ProposalStudioModal> {
                           ],
                         ),
                       ),
+                      const SizedBox(height: 14),
+                      _buildCreativesCard(p),
                       if (_validationError != null) ...[
                         const SizedBox(height: 12),
                         Container(
@@ -569,6 +701,7 @@ class _V3ProposalStudioModalState extends State<V3ProposalStudioModal> {
           keyboardType: keyboardType,
           onChanged: (_) {
             if (_validationError != null) setState(() => _validationError = null);
+            _checkpointDraft();
           },
           style: V3Tokens.bodyMedium(p),
           decoration: InputDecoration(
@@ -591,10 +724,191 @@ class _V3ProposalStudioModalState extends State<V3ProposalStudioModal> {
     );
   }
 
+  Widget _buildCreativesCard(V3Palette p) {
+    return AnimatedBuilder(
+      animation: MobilePermissionManager.instance,
+      builder: (context, _) {
+        final pm = MobilePermissionManager.instance;
+        final camState = pm.statusOf(MobileCapability.camera);
+        final galState = pm.statusOf(MobileCapability.photos);
+        final micState = pm.statusOf(MobileCapability.microphone);
+
+        return Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: p.bgSecondary,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: p.borderDefault),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(Icons.collections_outlined, size: 16, color: p.accentText),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text('Creative assets & voice capture', style: V3Tokens.bodyMedium(p)),
+                  ),
+                  Text(
+                    '${_attachedCreatives.length} attached',
+                    style: V3Tokens.caption(p, color: p.textTertiary),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  _permChip(p, 'Camera', camState),
+                  _permChip(p, 'Gallery', galState),
+                  _permChip(p, 'Voice', micState),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  _mediaActionButton(
+                    p: p,
+                    icon: Icons.photo_camera_outlined,
+                    label: _capturingMedia ? 'Capturing…' : 'Take photo',
+                    badgeText: camState.label,
+                    badgeOk: camState.canProceed,
+                    onTap: _capturingMedia ? null : () => _attachMediaCreative(useCamera: true),
+                  ),
+                  _mediaActionButton(
+                    p: p,
+                    icon: Icons.photo_library_outlined,
+                    label: 'Choose from gallery',
+                    badgeText: galState.label,
+                    badgeOk: galState.canProceed,
+                    onTap: _capturingMedia ? null : () => _attachMediaCreative(useCamera: false),
+                  ),
+                ],
+              ),
+              if (_attachedCreatives.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (int i = 0; i < _attachedCreatives.length; i++)
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: p.bgPrimary,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: p.borderDefault),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              _attachedCreatives[i]['source'] == 'camera'
+                                  ? Icons.photo_camera_outlined
+                                  : Icons.image_outlined,
+                              size: 14,
+                              color: p.accentText,
+                            ),
+                            const SizedBox(width: 6),
+                            Text(
+                              '${_attachedCreatives[i]['label'] ?? 'Creative'}'
+                              '${_attachedCreatives[i]['width'] != null ? ' · ${_attachedCreatives[i]['width']}×${_attachedCreatives[i]['height']}' : ''}',
+                              style: V3Tokens.caption(p, color: p.textPrimary),
+                            ),
+                            const SizedBox(width: 6),
+                            GestureDetector(
+                              onTap: () => setState(() => _attachedCreatives.removeAt(i)),
+                              child: Icon(Icons.close_rounded, size: 14, color: p.iconTertiary),
+                            ),
+                          ],
+                        ),
+                      ),
+                  ],
+                ),
+              ],
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _mediaActionButton({
+    required V3Palette p,
+    required IconData icon,
+    required String label,
+    required String badgeText,
+    required bool badgeOk,
+    required VoidCallback? onTap,
+  }) {
+    final tone = badgeOk ? p.chipColors('lime') : p.chipColors('neutral');
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(10),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 44),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          decoration: BoxDecoration(
+            color: p.bgPrimary,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: p.borderDefault),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 16, color: p.textPrimary),
+              const SizedBox(width: 7),
+              Text(label, style: V3Tokens.bodyMedium(p)),
+              const SizedBox(width: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                decoration: BoxDecoration(
+                  color: tone.bg,
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Text(
+                  badgeText,
+                  style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, color: tone.fg),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _smallKpiField(V3Palette p, String label, TextEditingController ctrl, {double width = 106}) {
     return SizedBox(
       width: width,
       child: _labeledField(p, label, ctrl, '0', keyboardType: TextInputType.number),
+    );
+  }
+
+  Widget _permChip(V3Palette p, String title, PermissionGrantState state) {
+    final tone = state == PermissionGrantState.granted
+        ? 'lime'
+        : state == PermissionGrantState.limited
+            ? 'cyan'
+            : state == PermissionGrantState.permanentlyDenied
+                ? 'rose'
+                : 'neutral';
+    final c = p.chipColors(tone);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(
+        color: c.bg,
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Text(
+        '$title: ${state.label}',
+        style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: c.fg),
+      ),
     );
   }
 }

@@ -45,5 +45,22 @@
 	<true/>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>CampaignGrid uses your camera to capture live billboard, storefront, and event creative proofs directly into a campaign brief.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>CampaignGrid accesses your photo library so you can attach creative assets and ad placement references to campaign proposals.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>CampaignGrid saves exported campaign snapshots and creative proofs to your photo library.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>CampaignGrid uses the microphone for hands-free voice-to-brief AI dictation and review voice notes.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>CampaignGrid uses speech recognition to transcribe spoken campaign goals directly into proposal drafts.</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 </dict>
 </plist>
