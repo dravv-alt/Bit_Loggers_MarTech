@@ -25,7 +25,12 @@ import {
   SegmentedControlItem,
 } from '@/components/base/segmented-control/segmented-control';
 import { cx } from '@/utils/cx';
-import { evaluateCampaignCapabilities } from './stateMachine';
+import {
+  evaluateCampaignCapabilities,
+  isManagerOrAdminRole,
+  isScheduleActive,
+  normalizeRole,
+} from './stateMachine';
 import type { Campaign, ScheduleEvent, WorkspaceUser } from './types';
 import { workspaceApi } from './workspaceApi';
 import { CalendarMiniSidebar } from './calendar/CalendarMiniSidebar';
@@ -225,8 +230,8 @@ export function CalendarView({
     if (flight.campaign) {
       return evaluateCampaignCapabilities(flight.campaign, currentUser).canSchedule;
     }
-    const r = currentUser.role.trim().toLowerCase();
-    return r === 'admin' || r === 'marketer';
+    const r = normalizeRole(currentUser.role);
+    return isManagerOrAdminRole(r) || r === 'contributor';
   };
 
   const toggleChannel = (channel: string) => {

@@ -50,7 +50,7 @@ import {
   toCalendarDate,
 } from './calendar/calendarTypes';
 import { CampaignAuditTimeline, VersionsDiffPanel } from './DrawerDiffAndAuditTabs';
-import { evaluateCampaignCapabilities, isScheduleActive } from './stateMachine';
+import { evaluateCampaignCapabilities, evaluateOrgCapabilities, isScheduleActive } from './stateMachine';
 import type {
   AuditEventItem,
   Campaign,
@@ -239,14 +239,15 @@ export function CampaignDetailDrawer({
     );
   }, [calendarEvents, campaign, schedRange, schedChannel]);
 
+  const orgCaps = evaluateOrgCapabilities(currentUser);
   const filteredDiscussions = useMemo(() => {
     const visible = discussions.filter((m) =>
-      m.is_internal_only ? currentUser.role !== 'marketer' : true,
+      m.is_internal_only ? orgCaps.can_view_internal_notes : true,
     );
     if (discussionVersionFilter === 'ALL') return visible;
     const vNo = Number(discussionVersionFilter);
     return visible.filter((m) => m.version_no === vNo || m.version_id === curVer?.version_id);
-  }, [curVer?.version_id, currentUser.role, discussionVersionFilter, discussions]);
+  }, [curVer?.version_id, discussionVersionFilter, discussions, orgCaps.can_view_internal_notes]);
 
   if (!campaignId) return null;
 
@@ -1402,10 +1403,10 @@ export function CampaignDetailDrawer({
                         />
                         <span>Anchor to v{curVer?.version_no ?? 1}</span>
                       </div>
-                      {currentUser.role !== 'marketer' && (
+                      {orgCaps.can_post_internal_notes && (
                         <div className="flex items-center gap-2 text-caption-1-medium text-text-secondary">
                           <Switch
-                            aria-label="Internal reviewer note"
+                            aria-label="Internal agency note"
                             isSelected={isInternalNote}
                             onChange={setIsInternalNote}
                           />
@@ -1418,10 +1419,18 @@ export function CampaignDetailDrawer({
                       size="small"
                       variant="primary"
                       leadingIcon={RiSendPlaneLine}
-                      disabled={sendingComment || !commentText.trim()}
+                      disabled={
+                        sendingComment ||
+                        !commentText.trim() ||
+                        (isInternalNote ? !orgCaps.can_post_internal_notes : !orgCaps.can_post_client_comments)
+                      }
                       onClick={handleSendComment}
                     >
-                      {sendingComment ? 'Sending…' : 'Post note'}
+                      {!orgCaps.can_post_client_comments
+                        ? 'View only'
+                        : sendingComment
+                          ? 'Sending…'
+                          : 'Post note'}
                     </Button>
                   </div>
                 </div>

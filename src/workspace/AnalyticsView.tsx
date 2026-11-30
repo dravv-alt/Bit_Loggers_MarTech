@@ -9,6 +9,7 @@ import {
   RiPriceTag3Fill,
   RiRefreshLine,
 } from '@remixicon/react';
+import { RiLockLine } from '@remixicon/react';
 import { StatCards, type Stat } from '@/components/application/dashboard/stat-cards';
 import { Badge } from '@/components/base/badges/badge';
 import { Chip } from '@/components/base/badges/chip';
@@ -25,6 +26,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/base/table/table';
+import { evaluateOrgCapabilities, roleDisplayLabel } from './stateMachine';
 import type { AnalyticsPayload, Campaign, WorkspaceUser } from './types';
 import { channelChipColor, formatMoney, workspaceApi } from './workspaceApi';
 import { AcquisitionFunnelCard } from './marketing/AcquisitionFunnelCard';
@@ -56,16 +58,28 @@ export function AnalyticsView({
   onNotify?: (title: string, description: string, status?: 'success' | 'error' | 'information') => void;
   onAuditRecorded?: () => void;
 }) {
+  const orgCaps = evaluateOrgCapabilities(currentUser);
   const [channelFilter, setChannelFilter] = useState('All');
   const [dateRange, setDateRange] = useState<'7d' | '30d' | '90d' | 'ytd'>('30d');
   const [data, setData] = useState<AnalyticsPayload | null>(null);
   const [loading, setLoading] = useState(true);
+  const [accessError, setAccessError] = useState<string | null>(null);
 
   const load = async (ch = channelFilter) => {
+    if (!orgCaps.can_view_cross_client_analytics) {
+      setAccessError(
+        'Cross-client performance and margin analytics are restricted for your role. Contact a Workspace Manager or Organization Admin for access.',
+      );
+      setLoading(false);
+      return;
+    }
     setLoading(true);
+    setAccessError(null);
     try {
       const payload = await workspaceApi.getAnalytics(ch, currentUser);
       setData(payload);
+    } catch (err: unknown) {
+      setAccessError((err as Error).message || 'Could not load portfolio analytics.');
     } finally {
       setLoading(false);
     }
@@ -73,7 +87,20 @@ export function AnalyticsView({
 
   useEffect(() => {
     load(channelFilter);
-  }, [channelFilter, currentUser.id]);
+  }, [channelFilter, currentUser.id, currentUser.role]);
+
+  if (accessError) {
+    return (
+      <section className="flex flex-col items-center justify-center gap-3 rounded-3xl border border-border-button-default bg-background-secondary-default px-6 py-14 text-center shadow-card">
+        <div className="flex size-12 items-center justify-center rounded-2xl bg-background-primary-default text-text-secondary shadow-card">
+          <RiLockLine className="size-6" aria-hidden />
+        </div>
+        <h2 className="text-title-2-semibold text-text-primary">Analytics access restricted</h2>
+        <p className="max-w-md text-body-regular text-text-secondary">{accessError}</p>
+        <Badge color="neutral">{roleDisplayLabel(currentUser.role)}</Badge>
+      </section>
+    );
+  }
 
   const rangeFactor = dateRange === '7d' ? 0.96 : dateRange === '30d' ? 1 : dateRange === '90d' ? 1.04 : 1.07;
   const kpis = data?.summary?.kpis;

@@ -1,4 +1,174 @@
-import type { Campaign, ScheduleEvent, WorkspaceUser } from './types';
+import type { Campaign, OrgCapabilities, OrgRole, ScheduleEvent, WorkspaceUser } from './types';
+
+export const ORG_ROLE_META: Record<OrgRole, { label: string; rank: number; summary: string }> = {
+  org_owner: {
+    label: 'Organization owner',
+    rank: 700,
+    summary: 'Full governance, billing, SSO, security, approvals, and workspace deletion.',
+  },
+  org_admin: {
+    label: 'Organization admin',
+    rank: 600,
+    summary: 'Full billing, security, teams, briefs, approvals override, and analytics.',
+  },
+  workspace_manager: {
+    label: 'Workspace manager',
+    rank: 500,
+    summary: 'Manage workspace members, briefs, scheduling, and Tier-1 approvals under cap.',
+  },
+  contributor: {
+    label: 'Contributor',
+    rank: 400,
+    summary: 'Draft and edit own/assigned briefs, request publishing, and Agency chat.',
+  },
+  reviewer: {
+    label: 'Reviewer',
+    rank: 300,
+    summary: 'Approve or reject assigned review gates, internal notes, and client comments.',
+  },
+  client_guest: {
+    label: 'External client',
+    rank: 200,
+    summary: 'Request briefs, client sign-off gate, and client-visible comments only.',
+  },
+  stakeholder: {
+    label: 'Read-only stakeholder',
+    rank: 100,
+    summary: 'View client comments, internal notes, and assigned-client analytics.',
+  },
+};
+
+export function normalizeRole(rawRole?: string | null): OrgRole {
+  const s = (rawRole || 'contributor').trim().toLowerCase();
+  switch (s) {
+    case 'org_owner':
+    case 'owner':
+    case 'admin':
+      return 'org_owner';
+    case 'org_admin':
+      return 'org_admin';
+    case 'workspace_manager':
+    case 'campaign_manager':
+    case 'lead':
+      return 'workspace_manager';
+    case 'contributor':
+    case 'editor':
+    case 'marketer':
+      return 'contributor';
+    case 'reviewer':
+    case 'approver':
+      return 'reviewer';
+    case 'client_guest':
+    case 'client':
+    case 'guest':
+      return 'client_guest';
+    case 'stakeholder':
+    case 'viewer':
+      return 'stakeholder';
+    default:
+      return 'contributor';
+  }
+}
+
+export function roleDisplayLabel(rawRole?: string | null): string {
+  const r = normalizeRole(rawRole);
+  return ORG_ROLE_META[r].label;
+}
+
+export function isManagerOrAdminRole(rawRole?: string | null): boolean {
+  const r = normalizeRole(rawRole);
+  return r === 'org_owner' || r === 'org_admin' || r === 'workspace_manager';
+}
+
+export function evaluateOrgCapabilities(
+  user?: WorkspaceUser | null,
+  spendCeilingUsd = 50000,
+): OrgCapabilities {
+  const role = normalizeRole(user?.role);
+  const ceiling = Number(spendCeilingUsd) || 50000;
+
+  const teamManagementScope: OrgCapabilities['team_management_scope'] =
+    role === 'org_owner' || role === 'org_admin'
+      ? 'full'
+      : role === 'workspace_manager'
+        ? 'workspace_scoped'
+        : 'none';
+
+  const briefsMode: OrgCapabilities['briefs_mode'] =
+    role === 'org_owner' || role === 'org_admin' || role === 'workspace_manager'
+      ? 'full'
+      : role === 'contributor'
+        ? 'draft_only'
+        : role === 'client_guest'
+          ? 'request_only'
+          : 'none';
+
+  const editingScope: OrgCapabilities['editing_scope'] =
+    role === 'org_owner' || role === 'org_admin' || role === 'workspace_manager'
+      ? 'full'
+      : role === 'contributor'
+        ? 'own_or_assigned'
+        : 'none';
+
+  const approvalScope: OrgCapabilities['approval_scope'] =
+    role === 'org_owner' || role === 'org_admin'
+      ? 'override'
+      : role === 'workspace_manager'
+        ? 'tier_1_capped'
+        : role === 'reviewer'
+          ? 'assigned_gates'
+          : role === 'client_guest'
+            ? 'client_signoff'
+            : 'none';
+
+  const schedulingScope: OrgCapabilities['scheduling_scope'] =
+    role === 'org_owner' || role === 'org_admin' || role === 'workspace_manager'
+      ? 'full'
+      : role === 'contributor'
+        ? 'request_only'
+        : 'none';
+
+  const internalNotesScope: OrgCapabilities['internal_notes_scope'] =
+    role === 'client_guest'
+      ? 'blocked'
+      : role === 'reviewer' || role === 'stakeholder'
+        ? 'internal_only'
+        : 'full';
+
+  const clientCommentsScope: OrgCapabilities['client_comments_scope'] =
+    role === 'stakeholder' ? 'view_only' : 'full';
+
+  const analyticsScope: OrgCapabilities['analytics_scope'] =
+    role === 'org_owner' || role === 'org_admin'
+      ? 'full'
+      : role === 'workspace_manager' || role === 'stakeholder'
+        ? 'assigned_clients'
+        : role === 'client_guest'
+          ? 'blocked'
+          : 'none';
+
+  return {
+    role,
+    role_label: ORG_ROLE_META[role].label,
+    rank: ORG_ROLE_META[role].rank,
+    spend_ceiling_usd: ceiling,
+    can_delete_org: role === 'org_owner',
+    can_manage_billing_sso: role === 'org_owner' || role === 'org_admin',
+    team_management_scope: teamManagementScope,
+    briefs_mode: briefsMode,
+    editing_scope: editingScope,
+    approval_scope: approvalScope,
+    scheduling_scope: schedulingScope,
+    internal_notes_scope: internalNotesScope,
+    client_comments_scope: clientCommentsScope,
+    analytics_scope: analyticsScope,
+    can_view_internal_notes: internalNotesScope !== 'blocked',
+    can_post_internal_notes: ['org_owner', 'org_admin', 'workspace_manager', 'contributor', 'reviewer'].includes(role),
+    can_view_client_comments: true,
+    can_post_client_comments: clientCommentsScope === 'full',
+    can_view_cross_client_analytics: analyticsScope === 'full' || analyticsScope === 'assigned_clients',
+  };
+}
 
 export type CampaignStage =
   | 'Draft'
@@ -35,6 +205,7 @@ export interface CampaignCapabilities {
   isOwner: boolean;
   isAdmin: boolean;
   isReviewerRole: boolean;
+  orgCaps: OrgCapabilities;
   canEdit: boolean;
   editBlockedReason: string | null;
   canSubmit: boolean;
@@ -43,6 +214,8 @@ export interface CampaignCapabilities {
   reviewBlockedReason: string | null;
   canSchedule: boolean;
   scheduleBlockedReason: string | null;
+  canComplete: boolean;
+  completeBlockedReason: string | null;
   lockInfo: LockLeaseInfo;
   validNextStages: CampaignStage[];
   nextAction: WorkflowActionPrompt | null;
@@ -158,29 +331,37 @@ export function evaluateLockState(
 }
 
 export function canCreateCampaign(user: WorkspaceUser): boolean {
-  const r = user.role.trim().toLowerCase();
-  return r === 'marketer' || r === 'admin';
+  const r = normalizeRole(user?.role);
+  return ['org_owner', 'org_admin', 'workspace_manager', 'contributor', 'client_guest'].includes(r);
 }
 
 export function evaluateCampaignCapabilities(
   campaign: Campaign,
   currentUser: WorkspaceUser,
   nowMs = Date.now(),
+  spendCeilingUsd = 50000,
 ): CampaignCapabilities {
   const stage = normalizeCampaignStage(campaign.status);
-  const role = currentUser.role.trim().toLowerCase();
+  const orgCaps = evaluateOrgCapabilities(currentUser, spendCeilingUsd);
+  const role = orgCaps.role;
   const isOwner = campaign.owner_id === currentUser.id;
-  const isAdmin = role === 'admin';
-  const isReviewerRole = role === 'reviewer' || isAdmin;
+  const isAdmin = isManagerOrAdminRole(role);
+  const assignedEditors = Array.isArray(campaign.assigned_editor_ids) ? campaign.assigned_editor_ids : [];
+  const assignedReviewers = Array.isArray(campaign.assigned_reviewer_ids) ? campaign.assigned_reviewer_ids : [];
+  const isAssignedEditor = assignedEditors.includes(currentUser.id);
+  const isReviewerRole = ['org_owner', 'org_admin', 'workspace_manager', 'reviewer', 'client_guest'].includes(role);
   const lockInfo = evaluateLockState(campaign.active_lock, currentUser.id, nowMs);
   const lockedByOther = lockInfo.status === 'held_by_other';
 
+  const canEditRole = ['org_owner', 'org_admin', 'workspace_manager', 'contributor'].includes(role);
   let canEdit = false;
   let editBlockedReason: string | null = null;
   if (stage === 'Completed') {
     editBlockedReason = 'Completed campaigns are archived and read-only.';
-  } else if (!isOwner && !isAdmin) {
-    editBlockedReason = 'Only the campaign owner or an administrator can revise this brief.';
+  } else if (!canEditRole) {
+    editBlockedReason = `Role "${orgCaps.role_label}" does not have brief editing privileges.`;
+  } else if (!isOwner && !isAdmin && !isAssignedEditor) {
+    editBlockedReason = 'Only the campaign owner, assigned editors, or a manager/admin can revise this brief.';
   } else if (lockedByOther) {
     editBlockedReason = `Active edit lease held by ${lockInfo.holderName || 'another editor'}.`;
   } else {
@@ -189,8 +370,10 @@ export function evaluateCampaignCapabilities(
 
   let canSubmit = false;
   let submitBlockedReason: string | null = null;
-  if (!isOwner && !isAdmin) {
-    submitBlockedReason = 'Only the campaign owner can submit this brief for review.';
+  if (!canEditRole) {
+    submitBlockedReason = `Role "${orgCaps.role_label}" cannot submit proposals for review.`;
+  } else if (!isOwner && !isAdmin && !isAssignedEditor) {
+    submitBlockedReason = 'Only the campaign owner or manager can submit this brief for review.';
   } else if (lockedByOther) {
     submitBlockedReason = `Edit lease held by ${lockInfo.holderName || 'another editor'}.`;
   } else if (stage !== 'Draft' && stage !== 'ChangesRequested') {
@@ -205,13 +388,27 @@ export function evaluateCampaignCapabilities(
   const curDecision = (campaign.decisions || []).find(
     (d) => d.version_id === campaign.current_version_id,
   );
+  const effectiveBudget = Number(campaign.current_version?.budget ?? campaign.budget ?? 0);
+  const ceiling = Number(spendCeilingUsd) || 50000;
+  const userClients = Array.isArray(currentUser.assigned_client_ids) ? currentUser.assigned_client_ids : [];
+  const clientAllowed =
+    role !== 'client_guest'
+      ? true
+      : Boolean(campaign.client_gate_enabled) ||
+        assignedReviewers.includes(currentUser.id) ||
+        Boolean(campaign.client_id && userClients.includes(campaign.client_id));
+
   let canReview = false;
   let reviewBlockedReason: string | null = null;
   if (isOwner) {
     reviewBlockedReason =
-      'Owner self-approval lock active: Switch to a reviewer account to record a signoff.';
+      'Owner self-approval lock active: A peer reviewer or manager must record this signoff.';
   } else if (!isReviewerRole) {
-    reviewBlockedReason = 'Reviewer privileges required to record signoff decisions.';
+    reviewBlockedReason = `Role "${orgCaps.role_label}" cannot record review signoff decisions.`;
+  } else if (role === 'workspace_manager' && effectiveBudget >= ceiling) {
+    reviewBlockedReason = `Tier-1 manager signoff applies below $${ceiling.toLocaleString('en-US')}. Escalate to Compliance Reviewer or Org Admin.`;
+  } else if (role === 'client_guest' && !clientAllowed) {
+    reviewBlockedReason = 'Client signoff gate is not enabled for your assigned client workspace.';
   } else if (curDecision) {
     reviewBlockedReason = `Active version already received a ${curDecision.decision} decision.`;
   } else if (stage !== 'Submitted') {
@@ -220,10 +417,13 @@ export function evaluateCampaignCapabilities(
     canReview = true;
   }
 
+  const canScheduleRole = ['org_owner', 'org_admin', 'workspace_manager', 'contributor'].includes(role);
   let canSchedule = false;
   let scheduleBlockedReason: string | null = null;
-  if (!isOwner && !isAdmin) {
-    scheduleBlockedReason = 'Only the campaign owner or an administrator can book flight windows.';
+  if (!canScheduleRole) {
+    scheduleBlockedReason = `Role "${orgCaps.role_label}" cannot schedule flight windows.`;
+  } else if (!isOwner && !isAdmin) {
+    scheduleBlockedReason = 'Only the campaign owner, a manager, or an administrator can book flight windows.';
   } else if (stage !== 'Approved' && stage !== 'Scheduled') {
     scheduleBlockedReason =
       'Only approved versions can lock a slot on the production channel calendar.';
@@ -231,6 +431,18 @@ export function evaluateCampaignCapabilities(
     scheduleBlockedReason = 'Current version does not have an APPROVED review decision.';
   } else {
     canSchedule = true;
+  }
+
+  let canComplete = false;
+  let completeBlockedReason: string | null = null;
+  if (!canScheduleRole) {
+    completeBlockedReason = `Role "${orgCaps.role_label}" cannot archive completed flights.`;
+  } else if (!isOwner && !isAdmin) {
+    completeBlockedReason = 'Only the owner or manager/admin can complete a scheduled flight.';
+  } else if (stage !== 'Scheduled') {
+    completeBlockedReason = 'Only active Scheduled flights can be marked Completed.';
+  } else {
+    canComplete = true;
   }
 
   let nextAction: WorkflowActionPrompt | null = null;
@@ -250,6 +462,7 @@ export function evaluateCampaignCapabilities(
     isOwner,
     isAdmin,
     isReviewerRole,
+    orgCaps,
     canEdit,
     editBlockedReason,
     canSubmit,
@@ -258,6 +471,8 @@ export function evaluateCampaignCapabilities(
     reviewBlockedReason,
     canSchedule,
     scheduleBlockedReason,
+    canComplete,
+    completeBlockedReason,
     lockInfo,
     validNextStages: ALLOWED_NEXT_STAGES[stage],
     nextAction,
@@ -437,6 +652,45 @@ export function runClientStateMachineSelfTests(): Array<{
         diagnosticDotColor('ERROR') === 'rose' &&
         outboxChipColor('PROCESSING') === 'blue',
       note: 'Telemetry & outbox chips preserve exact semantic severity.',
+    },
+    {
+      id: 'SM-09',
+      category: 'QA-03',
+      name: 'Workspace Manager Tier-1 signoff enforces <$50k ceiling while Reviewer escalates above',
+      run: () => {
+        const mgr: WorkspaceUser = { id: 'u-mgr', name: 'Priya', email: 'priya@co.com', role: 'workspace_manager' };
+        const lowCap = evaluateCampaignCapabilities(makeCamp('Submitted', { budget: 25000 }), mgr);
+        const highCap = evaluateCampaignCapabilities(makeCamp('Submitted', { budget: 75000 }), mgr);
+        return lowCap.canReview && !highCap.canReview;
+      },
+      note: 'Tier-1 cap blocks manager signoff >= $50,000 cleanly.',
+    },
+    {
+      id: 'SM-10',
+      category: 'QA-03',
+      name: 'External Client Guest is blocked from internal notes and cross-client analytics',
+      run: () => {
+        const clientCaps = evaluateOrgCapabilities({
+          id: 'u-client',
+          name: 'Lucas',
+          email: 'lucas@client.com',
+          role: 'client_guest',
+        });
+        const contribCaps = evaluateOrgCapabilities({
+          id: 'u-contrib',
+          name: 'Alice',
+          email: 'alice@co.com',
+          role: 'contributor',
+        });
+        return (
+          !clientCaps.can_view_internal_notes &&
+          !clientCaps.can_post_internal_notes &&
+          !clientCaps.can_view_cross_client_analytics &&
+          contribCaps.can_view_internal_notes &&
+          !contribCaps.can_view_cross_client_analytics
+        );
+      },
+      note: 'Client privacy & analytics walls mirror backend matrix 1:1.',
     },
   ];
 

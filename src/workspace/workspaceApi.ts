@@ -1,28 +1,44 @@
-import { api, apiRequest } from '../api.js';
+import {
+  api,
+  apiRequest,
+  clearStoredAuthSession,
+  getStoredAuthSession,
+  saveStoredAuthSession,
+  subscribeAuthExpired,
+} from '../api.js';
 import {
   canCreateCampaign,
   evaluateCampaignCapabilities,
   evaluateLockState,
+  evaluateOrgCapabilities,
+  isManagerOrAdminRole,
   isScheduleActive,
   normalizeCampaignStage,
+  normalizeRole,
   runClientStateMachineSelfTests,
 } from './stateMachine';
 import type {
   AnalyticsPayload,
   ApprovalDecision,
   AuditEventItem,
+  AuthSessionBundle,
   Campaign,
   CampaignVersion,
   CollaboratorOption,
   DiagnosticLogItem,
   DiscussionMessage,
   OfflineSyncItem,
+  OrgMemberRecord,
+  OrgMembershipSummary,
   OutboxEventItem,
   ScheduleEvent,
   SpendGuardrailState,
+  TeamInvitationRecord,
   TestReport,
   WorkspaceNotification,
+  WorkspaceOrganization,
   WorkspacePreferences,
+  WorkspaceTeam,
   WorkspaceUser,
 } from './types';
 
@@ -93,22 +109,68 @@ export function formatRelativeTime(iso: string): string {
 
 const DEFAULT_USERS: WorkspaceUser[] = [
   {
+    id: 'usr-admin-1',
+    name: 'Sarah Jenkins (Org Owner)',
+    email: 'sarah.admin@bitloggers.com',
+    role: 'org_owner',
+    org_id: 'org-demo-bitloggers',
+    assigned_client_ids: [],
+  },
+  {
+    id: 'usr-orgadmin-1',
+    name: 'Devon Brooks (Org Admin)',
+    email: 'devon.ops@bitloggers.com',
+    role: 'org_admin',
+    org_id: 'org-demo-bitloggers',
+    assigned_client_ids: [],
+  },
+  {
+    id: 'usr-manager-1',
+    name: 'Priya Nair (Campaign Manager)',
+    email: 'priya.manager@bitloggers.com',
+    role: 'workspace_manager',
+    org_id: 'org-demo-bitloggers',
+    assigned_client_ids: ['cli-acme', 'cli-nordic'],
+  },
+  {
     id: 'usr-marketer-1',
-    name: 'Alice Cooper',
+    name: 'Alice Cooper (Contributor)',
     email: 'alice.marketer@bitloggers.com',
-    role: 'marketer',
+    role: 'contributor',
+    org_id: 'org-demo-bitloggers',
+    assigned_client_ids: [],
   },
   {
     id: 'usr-reviewer-1',
-    name: 'Marcus Vance',
+    name: 'Marcus Vance (Reviewer)',
     email: 'marcus.reviewer@bitloggers.com',
     role: 'reviewer',
+    org_id: 'org-demo-bitloggers',
+    assigned_client_ids: [],
   },
   {
-    id: 'usr-admin-1',
-    name: 'Maya Lin',
-    email: 'maya.admin@bitloggers.com',
-    role: 'admin',
+    id: 'usr-reviewer-2',
+    name: 'Elena Rostova (Compliance)',
+    email: 'elena.compliance@bitloggers.com',
+    role: 'reviewer',
+    org_id: 'org-demo-bitloggers',
+    assigned_client_ids: [],
+  },
+  {
+    id: 'usr-client-1',
+    name: 'Lucas Thorne (External Client)',
+    email: 'lucas@acmeclient.com',
+    role: 'client_guest',
+    org_id: 'org-demo-bitloggers',
+    assigned_client_ids: ['cli-acme'],
+  },
+  {
+    id: 'usr-stakeholder-1',
+    name: 'Maya Lin (Read-Only Stakeholder)',
+    email: 'maya.exec@bitloggers.com',
+    role: 'stakeholder',
+    org_id: 'org-demo-bitloggers',
+    assigned_client_ids: ['cli-acme', 'cli-nordic'],
   },
 ];
 
@@ -619,6 +681,242 @@ export const workspaceApi = {
     return store.usingOfflineFallback;
   },
 
+  isDevBuild(): boolean {
+    const env = (import.meta as unknown as { env?: { DEV?: boolean } }).env;
+    return Boolean(env?.DEV);
+  },
+
+  getPublicEnv(key: string): string | undefined {
+    const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
+    return env?.[key];
+  },
+
+  getDefaultDemoUsers(): WorkspaceUser[] {
+    return [...DEFAULT_USERS];
+  },
+
+  getStoredAuthSession(): AuthSessionBundle | null {
+    return getStoredAuthSession() as AuthSessionBundle | null;
+  },
+
+  clearStoredAuthSession(): void {
+    clearStoredAuthSession();
+  },
+
+  subscribeAuthExpired(listener: () => void): () => void {
+    return subscribeAuthExpired(listener);
+  },
+
+  async restoreAuthSession(): Promise<AuthSessionBundle | null> {
+    const cached = getStoredAuthSession() as AuthSessionBundle | null;
+    if (!cached?.accessToken && !cached?.refreshToken) {
+      return null;
+    }
+    try {
+      const me = await api.getMe();
+      const latest = (getStoredAuthSession() as AuthSessionBundle | null) || cached;
+      const merged: AuthSessionBundle = {
+        ...latest,
+        user: me.user,
+        organization: me.organization || latest.organization || null,
+        memberships: me.memberships || latest.memberships || [],
+        capabilities: me.capabilities || latest.capabilities,
+        auth_mode: me.auth_mode || 'jwt',
+      };
+      saveStoredAuthSession(merged);
+      store.usingOfflineFallback = false;
+      return merged;
+    } catch (err: unknown) {
+      const status = (err as { status?: number })?.status;
+      if (status === 401 || status === 403) {
+        clearStoredAuthSession();
+        return null;
+      }
+      // Network unreachable — preserve offline fallback session if user was signed in
+      if (cached?.user) {
+        store.usingOfflineFallback = true;
+        return cached;
+      }
+      return null;
+    }
+  },
+
+  async signup(payload: {
+    name: string;
+    email: string;
+    password: string;
+    org_name?: string;
+    invite_token?: string;
+    industry?: string;
+    currency?: string;
+  }): Promise<AuthSessionBundle> {
+    return (await api.signup(payload)) as AuthSessionBundle;
+  },
+
+  async login(payload: { email: string; password: string; org_id?: string }): Promise<AuthSessionBundle> {
+    return (await api.login(payload)) as AuthSessionBundle;
+  },
+
+  async loginWithGoogle(payload: {
+    id_token: string;
+    org_name?: string;
+    invite_token?: string;
+  }): Promise<AuthSessionBundle> {
+    return (await api.loginWithGoogle(payload)) as AuthSessionBundle;
+  },
+
+  async demoLogin(userId: string, orgId?: string): Promise<AuthSessionBundle> {
+    try {
+      const fn = api.demoLogin as (id: string, org?: string | null) => Promise<unknown>;
+      const session = (await fn(userId, orgId ?? null)) as AuthSessionBundle;
+      store.usingOfflineFallback = false;
+      return session;
+    } catch (err: unknown) {
+      const status = (err as { status?: number })?.status;
+      if (status === 403 || status === 404) throw err;
+      const fallbackUser = DEFAULT_USERS.find((u) => u.id === userId) || DEFAULT_USERS[3];
+      store.usingOfflineFallback = true;
+      const localBundle: AuthSessionBundle = {
+        user: fallbackUser,
+        organization: {
+          org_id: 'org-demo-bitloggers',
+          name: 'Bit Loggers Studio',
+          slug: 'bit-loggers',
+          industry: 'MarTech',
+          default_currency: 'USD',
+          spend_ceiling_usd: 50000,
+        },
+        memberships: [
+          {
+            membership_id: `mem-${fallbackUser.id}`,
+            org_id: 'org-demo-bitloggers',
+            org_name: 'Bit Loggers Studio',
+            role: fallbackUser.role,
+          },
+        ],
+        capabilities: evaluateOrgCapabilities(fallbackUser),
+        accessToken: '',
+        refreshToken: '',
+      };
+      return localBundle;
+    }
+  },
+
+  async logout(): Promise<void> {
+    await api.logout();
+  },
+
+  async logoutAll(): Promise<void> {
+    await api.logoutAll();
+  },
+
+  async switchOrganization(orgId: string): Promise<AuthSessionBundle> {
+    return (await api.switchOrganization(orgId)) as AuthSessionBundle;
+  },
+
+  async verifyEmail(token: string): Promise<{ verified: boolean; user_id: string }> {
+    return (await api.verifyEmail(token)) as { verified: boolean; user_id: string };
+  },
+
+  async requestPasswordReset(email: string): Promise<{ accepted: boolean; dev_reset_token?: string }> {
+    return (await api.forgotPassword(email)) as { accepted: boolean; dev_reset_token?: string };
+  },
+
+  async resetPassword(token: string, newPassword: string): Promise<{ reset: boolean }> {
+    return (await api.resetPassword(token, newPassword)) as { reset: boolean };
+  },
+
+  async deleteAccount(): Promise<{ deleted: boolean; user_id: string }> {
+    return (await api.deleteAccount()) as { deleted: boolean; user_id: string };
+  },
+
+  async getCurrentOrganization(): Promise<{
+    organization: WorkspaceOrganization;
+    capabilities: AuthSessionBundle['capabilities'];
+  }> {
+    return (await api.getCurrentOrganization()) as {
+      organization: WorkspaceOrganization;
+      capabilities: AuthSessionBundle['capabilities'];
+    };
+  },
+
+  async updateOrganization(patch: {
+    name?: string;
+    industry?: string;
+    default_currency?: string;
+    spend_ceiling_usd?: number;
+  }): Promise<{ organization: WorkspaceOrganization; capabilities: AuthSessionBundle['capabilities'] }> {
+    const res = (await api.updateOrganization(patch)) as {
+      organization: WorkspaceOrganization;
+      capabilities: AuthSessionBundle['capabilities'];
+    };
+    const stored = getStoredAuthSession() as AuthSessionBundle | null;
+    if (stored && res?.organization) {
+      saveStoredAuthSession({
+        ...stored,
+        organization: res.organization,
+        capabilities: res.capabilities || stored.capabilities,
+      });
+    }
+    return res;
+  },
+
+  async deleteOrganization(): Promise<{ deleted: boolean; org_id: string }> {
+    return (await api.deleteOrganization()) as { deleted: boolean; org_id: string };
+  },
+
+  async listTeams(): Promise<WorkspaceTeam[]> {
+    const res = (await api.listTeams()) as { teams?: WorkspaceTeam[] };
+    return res.teams || [];
+  },
+
+  async createTeam(payload: { name: string; department?: string; lead_user_id?: string | null }): Promise<WorkspaceTeam> {
+    const res = (await api.createTeam(payload)) as { team: WorkspaceTeam };
+    return res.team;
+  },
+
+  async listMembers(): Promise<OrgMemberRecord[]> {
+    const res = (await api.listMembers()) as { members?: OrgMemberRecord[] };
+    return res.members || [];
+  },
+
+  async updateMember(
+    userId: string,
+    patch: {
+      role?: string;
+      team_id?: string | null;
+      title?: string | null;
+      reports_to_user_id?: string | null;
+      assigned_client_ids?: string[];
+      status?: string;
+    },
+  ): Promise<OrgMemberRecord> {
+    const res = (await api.updateMember(userId, patch)) as { member: OrgMemberRecord };
+    return res.member;
+  },
+
+  async listInvitations(): Promise<TeamInvitationRecord[]> {
+    const res = (await api.listInvitations()) as { invitations?: TeamInvitationRecord[] };
+    return res.invitations || [];
+  },
+
+  async createInvitation(payload: {
+    email: string;
+    target_role: string;
+    team_id?: string | null;
+  }): Promise<TeamInvitationRecord> {
+    const res = (await api.createInvitation(payload)) as { invitation: TeamInvitationRecord };
+    return res.invitation;
+  },
+
+  async revokeInvitation(inviteId: string): Promise<void> {
+    await api.revokeInvitation(inviteId);
+  },
+
+  async acceptInvitation(inviteToken: string): Promise<{ joined: boolean; org_id: string; role: string }> {
+    return (await api.acceptInvitation(inviteToken)) as { joined: boolean; org_id: string; role: string };
+  },
+
   async getUsers(): Promise<WorkspaceUser[]> {
     try {
       const res = await api.getUsers();
@@ -986,8 +1284,7 @@ export const workspaceApi = {
 
     const camp = store.campaigns.find((c) => c.campaign_id === id);
     if (!camp) throw new Error('Campaign not found');
-    const role = user.role.trim().toLowerCase();
-    if (role !== 'admin' && camp.owner_id !== user.id) {
+    if (!isManagerOrAdminRole(user.role) && camp.owner_id !== user.id) {
       throw new Error('Only the campaign owner or an administrator can release this flight window.');
     }
     const prevState = camp.status;
@@ -1008,6 +1305,33 @@ export const workspaceApi = {
       notifTitle: `${camp.title} unscheduled`,
       notifMessage: `${user.name} released the active calendar slot and returned the brief to Approved.`,
       priority: 'low',
+    });
+  },
+
+  async completeCampaign(id: string, user: WorkspaceUser): Promise<void> {
+    try {
+      await api.completeCampaign(id, user);
+      return;
+    } catch (err: unknown) {
+      const status = (err as { status?: number })?.status;
+      if (status && status < 500 && status !== 401) throw err;
+      store.usingOfflineFallback = true;
+    }
+
+    const camp = store.campaigns.find((c) => c.campaign_id === id);
+    if (!camp) throw new Error('Campaign not found');
+    if (!isManagerOrAdminRole(user.role) && camp.owner_id !== user.id) {
+      throw new Error('Only the campaign owner or manager can archive a completed flight.');
+    }
+    camp.status = 'Completed';
+    camp.updated_at = new Date().toISOString();
+    pushLocalEvent({
+      campaignId: id,
+      actor: user,
+      eventType: 'CAMPAIGN_COMPLETED',
+      previousState: 'Scheduled',
+      newState: 'Completed',
+      summary: `Marked ${camp.title} Completed and archived flight.`,
     });
   },
 
@@ -1082,10 +1406,14 @@ export const workspaceApi = {
     try {
       const res = await api.getDiscussions(id, user);
       if (Array.isArray(res?.messages)) return res.messages;
-    } catch {
-      // fallback
+    } catch (err: unknown) {
+      const status = (err as { status?: number })?.status;
+      if (status && status < 500 && status !== 401) throw err;
     }
-    return store.discussions[id] || [];
+    const orgCaps = evaluateOrgCapabilities(user);
+    return (store.discussions[id] || []).filter((m) =>
+      m.is_internal_only ? orgCaps.can_view_internal_notes : true,
+    );
   },
 
   async postDiscussion(
@@ -1109,7 +1437,16 @@ export const workspaceApi = {
       if (store.isOfflineSimulated) throw new Error('Simulated offline');
       await api.postDiscussion(id, body, user);
       return;
-    } catch {
+    } catch (err: unknown) {
+      const status = (err as { status?: number })?.status;
+      if (status && status < 500 && status !== 401) throw err;
+      const orgCaps = evaluateOrgCapabilities(user);
+      if (body.is_internal_only && !orgCaps.can_post_internal_notes) {
+        throw new Error('Your role cannot post internal-only agency notes.');
+      }
+      if (!body.is_internal_only && !orgCaps.can_post_client_comments) {
+        throw new Error('Read-only stakeholders cannot post comments.');
+      }
       const list = store.discussions[id] || [];
       list.push({
         message_id: `msg-${Date.now() % 100000}`,
@@ -1201,8 +1538,19 @@ export const workspaceApi = {
         const res = await api.getAnalytics(channel === 'All' ? '' : channel, user);
         if (res?.summary?.kpis) return res;
       }
-    } catch {
-      // fallback
+    } catch (err: unknown) {
+      const status = (err as { status?: number })?.status;
+      if (status && status < 500 && status !== 401) throw err;
+    }
+
+    const orgCaps = evaluateOrgCapabilities(user);
+    if (!orgCaps.can_view_cross_client_analytics) {
+      const role = normalizeRole(user?.role);
+      throw new Error(
+        role === 'client_guest'
+          ? 'External client accounts cannot access cross-client analytics and margins.'
+          : 'Your role does not include cross-client analytics and margins access.',
+      );
     }
 
     const channelMap = new Map<string, { channel: string; count: number; budget: number; roiSum: number; convSum: number }>();

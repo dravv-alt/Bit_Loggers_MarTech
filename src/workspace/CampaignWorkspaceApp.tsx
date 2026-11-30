@@ -7,6 +7,7 @@ import {
   RiDashboardLine,
   RiHome4Line,
   RiKanbanView2,
+  RiLogoutBoxRLine,
   RiMenuLine,
   RiNotification3Line,
   RiSettings4Line,
@@ -32,6 +33,7 @@ import {
 import { DirectionProvider } from '@/components/foundations/direction/direction';
 import { cx } from '@/utils/cx';
 import { AnalyticsView } from './AnalyticsView';
+import { AuthOnboardingView } from './AuthOnboardingView';
 import { CalendarView, type CalendarFocusRequest } from './CalendarView';
 import { CampaignDetailDrawer } from './CampaignDetailDrawer';
 import { GovernanceView } from './GovernanceView';
@@ -39,11 +41,19 @@ import { NotificationsView, toBoardUINotification } from './NotificationsView';
 import { OverviewView } from './OverviewView';
 import { PipelineView } from './PipelineView';
 import { ProposalStudioModal } from './ProposalStudioModal';
-import { canCreateCampaign } from './stateMachine';
+import {
+  canCreateCampaign,
+  evaluateOrgCapabilities,
+  normalizeRole,
+  roleDisplayLabel,
+} from './stateMachine';
 import type {
+  AuthSessionBundle,
   Campaign,
+  OrgMembershipSummary,
   ScheduleEvent,
   WorkspaceNotification,
+  WorkspaceOrganization,
   WorkspacePreferences,
   WorkspaceUser,
 } from './types';
@@ -122,12 +132,28 @@ export function CampaignWorkspaceApp({ onOpenOverview }: { onOpenOverview: () =>
     'audit' | 'outbox' | 'sync' | 'diagnostics' | 'tests'
   >('audit');
 
+  const [authState, setAuthState] = useState<'checking' | 'unauthenticated' | 'authenticated'>('checking');
+  const [organization, setOrganization] = useState<WorkspaceOrganization | null>(null);
+  const [memberships, setMemberships] = useState<OrgMembershipSummary[]>([]);
+  const [urlAuthParams] = useState(() => {
+    if (typeof window === 'undefined') {
+      return { invite: '', verify: '', reset: '' };
+    }
+    const q = new URLSearchParams(window.location.search);
+    return {
+      invite: q.get('invite') || '',
+      verify: q.get('verify') || '',
+      reset: q.get('reset') || '',
+    };
+  });
+
   const [users, setUsers] = useState<WorkspaceUser[]>([]);
   const [currentUser, setCurrentUser] = useState<WorkspaceUser>({
     id: 'usr-marketer-1',
-    name: 'Alice Cooper',
+    name: 'Alice Cooper (Contributor)',
     email: 'alice.marketer@bitloggers.com',
-    role: 'marketer',
+    role: 'contributor',
+    org_id: 'org-demo-bitloggers',
   });
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
   const [scheduleEvents, setScheduleEvents] = useState<ScheduleEvent[]>([]);
@@ -164,6 +190,16 @@ export function CampaignWorkspaceApp({ onOpenOverview }: { onOpenOverview: () =>
     [],
   );
 
+  const applySessionBundle = useCallback((session: AuthSessionBundle) => {
+    setCurrentUser({
+      ...session.user,
+      capabilities: session.capabilities || session.user.capabilities,
+    });
+    setOrganization(session.organization || null);
+    setMemberships(session.memberships || []);
+    setAuthState('authenticated');
+  }, []);
+
   const loadWorkspace = useCallback(
     async (user: WorkspaceUser = currentUser) => {
       const [userList, campList, calList, notifRes] = await Promise.all([
@@ -182,9 +218,40 @@ export function CampaignWorkspaceApp({ onOpenOverview }: { onOpenOverview: () =>
     [currentUser],
   );
 
+  // Restore stored JWT session on boot & handle single-flight expiry notifications
   useEffect(() => {
-    loadWorkspace(currentUser);
-  }, [currentUser.id]);
+    let active = true;
+    const unsubscribe = workspaceApi.subscribeAuthExpired(() => {
+      if (!active) return;
+      setAuthState('unauthenticated');
+      pushToast('Session expired', 'Please sign in again to continue.', 'information');
+    });
+
+    (async () => {
+      if (urlAuthParams.reset || urlAuthParams.verify) {
+        if (active) setAuthState('unauthenticated');
+        return;
+      }
+      const restored = await workspaceApi.restoreAuthSession();
+      if (!active) return;
+      if (restored?.user) {
+        applySessionBundle(restored);
+      } else {
+        setAuthState('unauthenticated');
+      }
+    })();
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [applySessionBundle, pushToast, urlAuthParams.reset, urlAuthParams.verify]);
+
+  useEffect(() => {
+    if (authState === 'authenticated') {
+      loadWorkspace(currentUser);
+    }
+  }, [authState, currentUser.id, currentUser.org_id, currentUser.role]);
 
   // Global Escape handler for stacked overlays (parity with Flutter v3 V3Shell)
   useEffect(() => {
@@ -224,16 +291,39 @@ export function CampaignWorkspaceApp({ onOpenOverview }: { onOpenOverview: () =>
     return undefined;
   }, [prefs.themePreset]);
 
-  const handleSelectUser = (userId: string) => {
-    const match = users.find((u) => u.id === userId);
-    if (!match) return;
-    setCurrentUser(match);
-    pushToast(
-      `Operating as ${match.name}`,
-      `Active permissions switched to ${match.role} role.`,
-      'information',
-    );
+  const handleSelectUser = async (userId: string) => {
+    try {
+      const session = await workspaceApi.demoLogin(userId);
+      applySessionBundle(session);
+      pushToast(
+        `Operating as ${session.user.name}`,
+        `Active permissions switched to ${roleDisplayLabel(session.user.role)}.`,
+        'information',
+      );
+      return;
+    } catch {
+      const match = users.find((u) => u.id === userId);
+      if (!match) return;
+      setCurrentUser(match);
+      pushToast(
+        `Operating as ${match.name}`,
+        `Active permissions switched to ${roleDisplayLabel(match.role)}.`,
+        'information',
+      );
+    }
   };
+
+  const handleSignedOut = useCallback(() => {
+    setAuthState('unauthenticated');
+    setOrganization(null);
+    setMemberships([]);
+    setCampaigns([]);
+    setScheduleEvents([]);
+    setNotifications([]);
+    setUnreadCount(0);
+    setInspectId(null);
+    setSettingsOpen(false);
+  }, []);
 
   const handleMarkRead = async (notificationId: string) => {
     await workspaceApi.markNotificationRead(notificationId, currentUser);
@@ -308,6 +398,13 @@ export function CampaignWorkspaceApp({ onOpenOverview }: { onOpenOverview: () =>
     }
   };
 
+  const orgCaps = useMemo(
+    () =>
+      currentUser.capabilities ||
+      evaluateOrgCapabilities(currentUser, Number(organization?.spend_ceiling_usd || 50000)),
+    [currentUser, organization?.spend_ceiling_usd],
+  );
+
   const userOptions: DashboardUserOption[] = useMemo(
     () =>
       users.map((u, idx) => ({
@@ -315,48 +412,55 @@ export function CampaignWorkspaceApp({ onOpenOverview }: { onOpenOverview: () =>
         initials: u.name.slice(0, 1).toUpperCase(),
         color: idx === 0 ? 'neutral' : idx === 1 ? 'lime' : 'blue',
         name: u.name,
-        roleLabel: u.role,
+        roleLabel: roleDisplayLabel(u.role),
       })),
     [users],
   );
 
   const navItems: DashboardNavItem[] = useMemo(
-    () => [
-      {
-        key: 'overview',
-        label: 'Overview',
-        icon: RiHome4Line,
-      },
-      {
-        key: 'pipeline',
-        label: 'Pipeline',
-        icon: RiKanbanView2,
-        badge: campaigns.length,
-      },
-      {
-        key: 'calendar',
-        label: 'Calendar',
-        icon: RiCalendarLine,
-      },
-      {
-        key: 'analytics',
-        label: 'Analytics',
-        icon: RiBarChartBoxLine,
-      },
-      {
-        key: 'notifications',
-        label: 'Notifications',
-        icon: RiNotification3Line,
-        badge: unreadCount > 0 ? unreadCount : undefined,
-      },
-      {
-        key: 'governance',
-        label: 'Governance & QA',
-        icon: RiShieldCheckLine,
-        badge: simFlags.pendingSyncCount > 0 ? simFlags.pendingSyncCount : undefined,
-      },
-    ],
-    [campaigns.length, simFlags.pendingSyncCount, unreadCount],
+    () => {
+      const items: DashboardNavItem[] = [
+        {
+          key: 'overview',
+          label: 'Overview',
+          icon: RiHome4Line,
+        },
+        {
+          key: 'pipeline',
+          label: 'Pipeline',
+          icon: RiKanbanView2,
+          badge: campaigns.length,
+        },
+        {
+          key: 'calendar',
+          label: 'Calendar',
+          icon: RiCalendarLine,
+        },
+      ];
+      if (orgCaps.can_view_cross_client_analytics) {
+        items.push({
+          key: 'analytics',
+          label: 'Analytics',
+          icon: RiBarChartBoxLine,
+        });
+      }
+      items.push(
+        {
+          key: 'notifications',
+          label: 'Notifications',
+          icon: RiNotification3Line,
+          badge: unreadCount > 0 ? unreadCount : undefined,
+        },
+        {
+          key: 'governance',
+          label: 'Governance & QA',
+          icon: RiShieldCheckLine,
+          badge: simFlags.pendingSyncCount > 0 ? simFlags.pendingSyncCount : undefined,
+        },
+      );
+      return items;
+    },
+    [campaigns.length, orgCaps.can_view_cross_client_analytics, simFlags.pendingSyncCount, unreadCount],
   );
 
   const mappedNotifs = useMemo(
@@ -365,6 +469,51 @@ export function CampaignWorkspaceApp({ onOpenOverview }: { onOpenOverview: () =>
   );
 
   const meta = SECTION_META[activeSection];
+
+  if (authState === 'checking') {
+    return (
+      <DirectionProvider locale="en-US">
+        <div
+          style={accentStyle}
+          className="flex min-h-dvh w-full items-center justify-center bg-background-full p-6 text-text-secondary"
+        >
+          <div className="flex items-center gap-3 rounded-2xl border border-border-button-default bg-background-primary-default px-5 py-3.5 shadow-card">
+            <span className="size-2.5 animate-pulse rounded-full bg-accent-600" aria-hidden />
+            <span className="text-body-2-medium text-text-primary">Restoring workspace session…</span>
+          </div>
+        </div>
+      </DirectionProvider>
+    );
+  }
+
+  if (authState === 'unauthenticated') {
+    return (
+      <DirectionProvider locale="en-US">
+        <div style={accentStyle} className="min-h-dvh w-full bg-background-full">
+          <AuthOnboardingView
+            initialInviteToken={urlAuthParams.invite}
+            initialVerifyToken={urlAuthParams.verify}
+            initialResetToken={urlAuthParams.reset}
+            onAuthenticated={applySessionBundle}
+            onBackToOverview={onOpenOverview}
+            onNotify={pushToast}
+          />
+          <NotificationViewport position="bottom-end">
+            {toasts.map((t) => (
+              <Notification
+                key={t.id}
+                title={t.title}
+                description={t.description}
+                status={t.status}
+                autoDismissDuration={4500}
+                onDismiss={() => setToasts((prev) => prev.filter((item) => item.id !== t.id))}
+              />
+            ))}
+          </NotificationViewport>
+        </div>
+      </DirectionProvider>
+    );
+  }
 
   return (
     <DirectionProvider locale="en-US">
@@ -382,8 +531,8 @@ export function CampaignWorkspaceApp({ onOpenOverview }: { onOpenOverview: () =>
           users={userOptions}
           selectedUserId={currentUser.id}
           onSelectUser={handleSelectUser}
-          teamName="CampaignGrid v3"
-          teamSubtitle={`${currentUser.role} · BoardUI`}
+          teamName={organization?.name || 'Bit Loggers Studio'}
+          teamSubtitle={roleDisplayLabel(currentUser.role)}
           onOpenOverview={onOpenOverview}
           onSupportClick={() => {
             setGovernanceTab('tests');
@@ -414,8 +563,8 @@ export function CampaignWorkspaceApp({ onOpenOverview }: { onOpenOverview: () =>
                 users={userOptions}
                 selectedUserId={currentUser.id}
                 onSelectUser={handleSelectUser}
-                teamName="CampaignGrid v3"
-                teamSubtitle={`${currentUser.role} · BoardUI`}
+                teamName={organization?.name || 'Bit Loggers Studio'}
+                teamSubtitle={roleDisplayLabel(currentUser.role)}
                 onOpenOverview={onOpenOverview}
                 onSupportClick={() => {
                   setGovernanceTab('tests');
@@ -515,6 +664,20 @@ export function CampaignWorkspaceApp({ onOpenOverview }: { onOpenOverview: () =>
                     Showcase
                   </Button>
 
+                  <Button
+                    variant="ghost"
+                    size="small"
+                    leadingIcon={RiLogoutBoxRLine}
+                    onClick={async () => {
+                      await workspaceApi.logout();
+                      handleSignedOut();
+                      pushToast('Signed out', 'Your workspace session ended safely.', 'information');
+                    }}
+                    aria-label="Sign out"
+                  >
+                    <span className="hidden xl:inline">Sign out</span>
+                  </Button>
+
                   <NotificationBell
                     notifications={mappedNotifs}
                     onMarkAllRead={handleMarkAllRead}
@@ -538,7 +701,7 @@ export function CampaignWorkspaceApp({ onOpenOverview }: { onOpenOverview: () =>
                         setStudioOpen(true);
                       }}
                     >
-                      New brief
+                      {normalizeRole(currentUser.role) === 'client_guest' ? 'Request brief' : 'New brief'}
                     </Button>
                   )}
                 </div>
@@ -680,7 +843,11 @@ export function CampaignWorkspaceApp({ onOpenOverview }: { onOpenOverview: () =>
           isOpen={settingsOpen}
           currentUser={currentUser}
           users={users}
+          organization={organization}
+          memberships={memberships}
           onSelectUser={handleSelectUser}
+          onSessionUpdated={applySessionBundle}
+          onSignedOut={handleSignedOut}
           onClose={() => {
             setSettingsOpen(false);
             setSimFlags(workspaceApi.getSimulationFlags());

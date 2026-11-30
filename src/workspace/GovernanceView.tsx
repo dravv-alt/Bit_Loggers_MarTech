@@ -285,8 +285,19 @@ export function GovernanceView({
 
   const filteredAudit = useMemo(() => {
     return auditList.filter((e) => {
-      if (auditRoleFilter === 'reviewer' && !(e.actor_name || '').toLowerCase().includes('marcus')) return false;
-      if (auditRoleFilter === 'marketer' && !(e.actor_name || '').toLowerCase().includes('alice') && !(e.actor_name || '').toLowerCase().includes('maya')) return false;
+      const actor = (e.actor_name || '').toLowerCase();
+      if (auditRoleFilter === 'reviewer' && !actor.includes('marcus') && !actor.includes('elena') && !actor.includes('reviewer')) return false;
+      if (
+        auditRoleFilter === 'marketer' &&
+        !actor.includes('alice') &&
+        !actor.includes('sarah') &&
+        !actor.includes('devon') &&
+        !actor.includes('priya') &&
+        !actor.includes('contributor') &&
+        !actor.includes('manager')
+      ) {
+        return false;
+      }
       if (auditRoleFilter === 'system' && e.actor_id && e.actor_id !== 'system') return false;
 
       if (auditTypeFilter === 'DECISIONS' && !e.event_type.includes('APPROVED') && !e.event_type.includes('CHANGES') && !e.event_type.includes('REJECTED')) return false;

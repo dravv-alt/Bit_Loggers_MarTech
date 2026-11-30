@@ -16,7 +16,13 @@ import { Chip } from '@/components/base/badges/chip';
 import { Button } from '@/components/base/buttons/button';
 import { CHANNEL_COLORS } from './marketing/SpendByChannelCard';
 import type { CalendarFocusRequest } from './CalendarView';
-import { evaluateCampaignCapabilities } from './stateMachine';
+import {
+  canCreateCampaign,
+  evaluateCampaignCapabilities,
+  evaluateOrgCapabilities,
+  normalizeRole,
+  roleDisplayLabel,
+} from './stateMachine';
 import type { Campaign, ScheduleEvent, WorkspaceUser } from './types';
 import {
   STATUS_CHIP_COLOR,
@@ -75,9 +81,12 @@ export function OverviewView({
     };
   }, [campaigns]);
 
+  const orgCaps = evaluateOrgCapabilities(currentUser);
+  const role = normalizeRole(currentUser.role);
+
   // Highest-priority spotlight item matched to current user role
   const spotlightCampaign = useMemo(() => {
-    if (currentUser.role === 'reviewer' && stats.inReview.length > 0) {
+    if ((role === 'reviewer' || role === 'client_guest') && stats.inReview.length > 0) {
       return stats.inReview[0];
     }
     return (
@@ -87,7 +96,7 @@ export function OverviewView({
       campaigns[0] ||
       null
     );
-  }, [campaigns, currentUser.role, stats]);
+  }, [campaigns, role, stats]);
 
   const channelAllocations = useMemo(() => {
     const map = new Map<string, number>();
@@ -220,16 +229,20 @@ export function OverviewView({
                   variant="primary"
                   size="small"
                   leadingIcon={
-                    currentUser.role === 'reviewer' ? RiCheckboxCircleLine : RiFlashlightLine
+                    role === 'reviewer' ? RiCheckboxCircleLine : RiFlashlightLine
                   }
                   onClick={() =>
                     onInspectCampaign(
                       spotlightCampaign.campaign_id,
-                      spotlightCampaign.status === 'Submitted' ? 'review' : 'overview',
+                      spotlightCampaign.status === 'Submitted' && orgCaps.approval_scope !== 'none'
+                        ? 'review'
+                        : 'overview',
                     )
                   }
                 >
-                  {spotlightCampaign.status === 'Submitted' && currentUser.role !== 'marketer'
+                  {spotlightCampaign.status === 'Submitted' &&
+                  spotlightCampaign.owner_id !== currentUser.id &&
+                  orgCaps.approval_scope !== 'none'
                     ? 'Review brief now'
                     : 'Open workspace brief'}
                 </Button>
@@ -239,9 +252,11 @@ export function OverviewView({
             <div className="flex flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-border-button-default bg-background-primary-default p-6 text-center">
               <RiSparkling2Line className="size-7 text-accent-600" aria-hidden />
               <p className="text-body-medium text-text-primary">No campaign proposals yet</p>
-              <Button variant="primary" size="small" onClick={onNewBrief}>
-                Create first brief
-              </Button>
+              {canCreateCampaign(currentUser) && (
+                <Button variant="primary" size="small" onClick={onNewBrief}>
+                  {role === 'client_guest' ? 'Request first brief' : 'Create first brief'}
+                </Button>
+              )}
             </div>
           )}
         </div>
@@ -326,13 +341,15 @@ export function OverviewView({
 
             <div className="flex items-center justify-between text-caption-1-regular text-text-secondary">
               <span>75% ceiling marker ({formatMoney(stats.ceilingCap)})</span>
-              <button
-                type="button"
-                onClick={() => onNavigateSection('analytics')}
-                className="cursor-pointer font-medium text-accent-600 hover:underline"
-              >
-                Spend guardrails →
-              </button>
+              {orgCaps.can_view_cross_client_analytics && (
+                <button
+                  type="button"
+                  onClick={() => onNavigateSection('analytics')}
+                  className="cursor-pointer font-medium text-accent-600 hover:underline"
+                >
+                  Spend guardrails →
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -347,14 +364,16 @@ export function OverviewView({
               Proportional planned & active budget across campaign lanes.
             </p>
           </div>
-          <Button
-            variant="ghost"
-            size="small"
-            trailingIcon={RiArrowRightLine}
-            onClick={() => onNavigateSection('analytics')}
-          >
-            Deep analytics
-          </Button>
+          {orgCaps.can_view_cross_client_analytics && (
+            <Button
+              variant="ghost"
+              size="small"
+              trailingIcon={RiArrowRightLine}
+              onClick={() => onNavigateSection('analytics')}
+            >
+              Deep analytics
+            </Button>
+          )}
         </div>
 
         <div className="flex h-3 w-full overflow-hidden rounded-full bg-background-tertiary-default">
@@ -414,7 +433,7 @@ export function OverviewView({
             {attentionItems.length === 0 ? (
               <div className="flex items-center gap-2.5 p-4 text-body-2-regular text-text-secondary">
                 <RiShieldCheckLine className="size-5 text-status-lime-text" aria-hidden />
-                All active briefs are up to date for your {currentUser.role} permissions.
+                All active briefs are up to date for your {roleDisplayLabel(currentUser.role).toLowerCase()} permissions.
               </div>
             ) : (
               attentionItems.map(({ camp, actionLabel, targetTab }) => (
