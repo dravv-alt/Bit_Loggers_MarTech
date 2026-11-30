@@ -35,6 +35,7 @@ export async function runInteractiveTour() {
   const marketer = await workflow.getUser('usr-marketer-1'); // Alice Cooper
   const reviewer1 = await workflow.getUser('usr-reviewer-1'); // Marcus Vance
   const reviewer2 = await workflow.getUser('usr-reviewer-2'); // Elena Rostova
+  const clientGuest = await workflow.getUser('usr-client-1'); // Lucas Thorne
 
   // Clean up previous tour artifacts so flights have fresh non-colliding slots
   await db.query(`
@@ -107,6 +108,7 @@ export async function runInteractiveTour() {
     // 1. Create a draft campaign
     createdCamp = await workflow.createCampaign(marketer, {
       title: 'Spring Audio Euphoria 2027',
+      client_id: 'cli-acme',
       objective: 'Launch seasonal outdoor wireless audio gear with high-contrast social reels and early bird pre-orders.',
       target_audience: 'Outdoor enthusiasts and audiophiles aged 20-38 with active lifestyle interests.',
       channel: 'Social',
@@ -197,15 +199,21 @@ export async function runInteractiveTour() {
       versionId: createdCamp.current_version_id
     });
 
-    // 4. Verify privacy masking: Marketer cannot see internal note
+    // 4. Verify privacy masking: External Client Guest cannot see internal agency notes, while internal contributors/reviewers can
     const marketerFeed = await workflow.getDiscussions(createdCamp.campaign_id, { user: marketer });
     const reviewerFeed = await workflow.getDiscussions(createdCamp.campaign_id, { user: reviewer1 });
+    const clientFeed = clientGuest
+      ? await workflow.getDiscussions(createdCamp.campaign_id, { user: clientGuest })
+      : [];
 
-    const privacyEnforced = !marketerFeed.some(m => m.is_internal_only) && reviewerFeed.some(m => m.is_internal_only);
+    const privacyEnforced =
+      (!clientGuest || !clientFeed.some(m => m.is_internal_only)) &&
+      marketerFeed.some(m => m.is_internal_only) &&
+      reviewerFeed.some(m => m.is_internal_only);
     const threadLinked = reply1.parent_message_id === msg1.message_id;
 
     step(6, 'Threaded Discussions, @Mentions & Internal Notes', (privacyEnforced && threadLinked) ? 'SUCCESS' : 'FAILED',
-         `Thread linked parent/child; @mention extracted for ${msg1.mentions?.length} user; internal financial note masked from marketer.`);
+         `Thread linked parent/child; @mention extracted for ${msg1.mentions?.length} user; internal agency note masked from external client guest.`);
   } catch (err) {
     step(6, 'Threaded Discussions, @Mentions & Internal Notes', 'FAILED', err.message);
   }

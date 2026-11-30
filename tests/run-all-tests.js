@@ -10,6 +10,7 @@ export async function runAllTests() {
   const marketer = await workflow.getUser('usr-marketer-1');
   const reviewer1 = await workflow.getUser('usr-reviewer-1');
   const reviewer2 = await workflow.getUser('usr-reviewer-2');
+  const clientGuest = await workflow.getUser('usr-client-1');
 
   function record(id, name, qa, passed, details) {
     results.push({ id, name, qa, passed, details });
@@ -343,7 +344,12 @@ export async function runAllTests() {
 
   // --- T-15: Discussion Threads, Version Anchoring & @Mention Notifications (FR-12) ---
   try {
-    const c15 = await workflow.createCampaign(marketer, { title: 'T-15 Collaboration Campaign', budget: 15000, channel: 'Search' });
+    const c15 = await workflow.createCampaign(marketer, {
+      title: 'T-15 Collaboration Campaign',
+      client_id: 'cli-acme',
+      budget: 15000,
+      channel: 'Search',
+    });
     const v1Id = c15.current_version_id;
 
     // 1. Marketer posts message anchored to v1 with an @mention for reviewer1
@@ -365,9 +371,12 @@ export async function runAllTests() {
       isInternalOnly: true
     });
 
-    // 4. Query discussions as reviewer vs marketer
+    // 4. Query discussions as reviewer, contributor (marketer), and external client_guest
     const reviewerDiscussions = await workflow.getDiscussions(c15.campaign_id, { user: reviewer1 });
     const marketerDiscussions = await workflow.getDiscussions(c15.campaign_id, { user: marketer });
+    const clientDiscussions = clientGuest
+      ? await workflow.getDiscussions(c15.campaign_id, { user: clientGuest })
+      : [];
 
     // 5. Query notifications for reviewer1 to check mention alert
     const notifs = await db.query(
@@ -378,7 +387,10 @@ export async function runAllTests() {
     const hasMentionAlert = notifs.rowCount > 0;
     const hasThreadLink = reply1.parent_message_id === msg1.message_id;
     const hasVersionAnchor = msg1.version_id === v1Id && msg1.version_no === 1;
-    const internalFiltered = !marketerDiscussions.some(m => m.is_internal_only) && reviewerDiscussions.some(m => m.is_internal_only);
+    const internalFiltered =
+      (!clientGuest || !clientDiscussions.some(m => m.is_internal_only)) &&
+      marketerDiscussions.some(m => m.is_internal_only) &&
+      reviewerDiscussions.some(m => m.is_internal_only);
 
     const passed = Boolean(
       msg1.mentions.includes(reviewer1.id) &&

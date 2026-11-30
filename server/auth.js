@@ -483,6 +483,61 @@ export class AuthService {
     });
   }
 
+  async demoLogin({ userId, orgId = null, deviceLabel = null, userAgent = null, ipAddress = null }) {
+    if (process.env.NODE_ENV === 'production' || process.env.ALLOW_DEMO_AUTH === 'false') {
+      throw authError(403, 'DEMO_AUTH_DISABLED', 'Demo quick-login is disabled in production.');
+    }
+    if (!userId) {
+      throw authError(400, 'MISSING_USER_ID', 'user_id is required for development quick-login.');
+    }
+    return this.db.withTransaction(async (client) => {
+      const userRes = await client.query(
+        `SELECT user_id, name, email, role, email_verified, status
+         FROM users
+         WHERE user_id = $1 AND status = 'active'`,
+        [userId],
+      );
+      const user = userRes.rows[0];
+      if (!user) {
+        throw authError(404, 'USER_NOT_FOUND', 'Requested demo account was not found.');
+      }
+
+      const memberships = await this.getUserMemberships(client, user.user_id);
+      const activeMem = (orgId ? memberships.find((m) => m.org_id === orgId) : null) || memberships[0];
+      if (!activeMem) {
+        throw authError(403, 'NO_ACTIVE_ORG', 'Demo account has no active workspace membership.');
+      }
+
+      const orgRes = await client.query(`SELECT * FROM organizations WHERE org_id = $1`, [activeMem.org_id]);
+      const activeOrg = orgRes.rows[0];
+      const userObj = {
+        id: user.user_id,
+        user_id: user.user_id,
+        name: user.name,
+        email: user.email,
+        role: activeMem.role,
+        org_id: activeOrg.org_id,
+        team_id: activeMem.team_id,
+        title: activeMem.title || null,
+        reports_to_user_id: activeMem.reports_to_user_id || null,
+        assigned_client_ids: activeMem.assigned_client_ids || [],
+        email_verified: Boolean(user.email_verified),
+      };
+
+      const tokens = await this._issueTokenPair(client, {
+        user: userObj,
+        activeOrg,
+        role: activeMem.role,
+        teamId: activeMem.team_id,
+        deviceLabel,
+        userAgent,
+        ipAddress,
+      });
+
+      return { user: userObj, organization: activeOrg, memberships, ...tokens };
+    });
+  }
+
   async loginWithGoogle({ idToken, orgName = null, inviteToken = null, fetchImpl = fetch, deviceLabel = null, userAgent = null, ipAddress = null }) {
     const profile = await verifyGoogleIdToken(idToken, { fetchImpl });
 

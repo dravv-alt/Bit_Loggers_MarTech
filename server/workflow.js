@@ -5,7 +5,9 @@ import {
   createWorkflowError,
   evaluateCampaignCapabilities,
   evaluateLockState,
+  evaluateOrgCapabilities,
   normalizeCampaignStage,
+  normalizeRole,
 } from './state-machines.js';
 
 export class WorkflowService {
@@ -25,19 +27,102 @@ export class WorkflowService {
     return crypto.createHash('sha256').update(JSON.stringify(payload || {})).digest('hex');
   }
 
-  async getUser(userId) {
-    const res = await this.db.query('SELECT user_id as id, name, email, role FROM users WHERE user_id = $1', [userId]);
-    return res.rows[0] || null;
+  _formatUserRow(row) {
+    if (!row) return null;
+    return {
+      id: row.user_id || row.id,
+      user_id: row.user_id || row.id,
+      name: row.name,
+      email: row.email,
+      role: row.mem_role || row.role,
+      global_role: row.role,
+      org_id: row.org_id || 'org-demo-bitloggers',
+      team_id: row.team_id || null,
+      title: row.title || null,
+      reports_to_user_id: row.reports_to_user_id || null,
+      assigned_client_ids: this.parseJsonField(row.assigned_client_ids, []),
+    };
   }
 
-  async getUsers() {
-    const res = await this.db.query('SELECT user_id as id, name, email, role FROM users ORDER BY name ASC');
-    return res.rows;
+  async _getOrgSpendCeiling(orgId) {
+    if (!orgId) return 50000;
+    const res = await this.db.query('SELECT spend_ceiling_usd FROM organizations WHERE org_id = $1', [orgId]);
+    const raw = res.rows[0]?.spend_ceiling_usd;
+    return raw ? Number(raw) : 50000;
   }
 
-  async getCampaign(campaignId) {
-    const res = await this.db.query('SELECT * FROM campaigns WHERE campaign_id = $1', [campaignId]);
-    return res.rows[0] || null;
+  _canUserViewCampaign(campaign, user) {
+    if (!user || !campaign) return true;
+    if (user.org_id && campaign.org_id && campaign.org_id !== user.org_id) {
+      return false;
+    }
+    const role = normalizeRole(user.role);
+    if (role !== 'client_guest') {
+      return true;
+    }
+    if (campaign.owner_id === user.id) return true;
+    const assignedClients = Array.isArray(user.assigned_client_ids) ? user.assigned_client_ids : [];
+    if (campaign.client_id && assignedClients.includes(campaign.client_id)) return true;
+    const assignedReviewers = this.parseJsonField(campaign.assigned_reviewer_ids, []);
+    return Array.isArray(assignedReviewers) && assignedReviewers.includes(user.id);
+  }
+
+  async getUser(userId, orgId = null) {
+    const params = [userId];
+    let sql = `
+      SELECT u.user_id, u.name, u.email, u.role,
+             m.org_id, m.team_id, m.role as mem_role, m.title, m.reports_to_user_id, m.assigned_client_ids
+      FROM users u
+      LEFT JOIN org_memberships m
+        ON u.user_id = m.user_id AND m.status = 'active'
+    `;
+    if (orgId) {
+      params.push(orgId);
+      sql += ` AND m.org_id = $2`;
+    }
+    sql += ` WHERE u.user_id = $1 ORDER BY m.created_at ASC NULLS LAST LIMIT 1`;
+    const res = await this.db.query(sql, params);
+    return this._formatUserRow(res.rows[0]);
+  }
+
+  async getUsers(orgId = null) {
+    if (orgId) {
+      const res = await this.db.query(
+        `SELECT u.user_id, u.name, u.email, u.role,
+                m.org_id, m.team_id, m.role as mem_role, m.title, m.reports_to_user_id, m.assigned_client_ids
+         FROM users u
+         JOIN org_memberships m
+           ON u.user_id = m.user_id AND m.org_id = $1 AND m.status = 'active'
+         ORDER BY u.name ASC`,
+        [orgId]
+      );
+      return res.rows.map((r) => this._formatUserRow(r));
+    }
+    const res = await this.db.query(
+      `SELECT u.user_id, u.name, u.email, u.role,
+              m.org_id, m.team_id, m.role as mem_role, m.title, m.reports_to_user_id, m.assigned_client_ids
+       FROM users u
+       LEFT JOIN org_memberships m ON u.user_id = m.user_id AND m.status = 'active'
+       ORDER BY u.name ASC`
+    );
+    return res.rows.map((r) => this._formatUserRow(r));
+  }
+
+  async getCampaign(campaignId, orgId = null) {
+    const params = [campaignId];
+    let sql = 'SELECT * FROM campaigns WHERE campaign_id = $1';
+    if (orgId) {
+      params.push(orgId);
+      sql += ' AND org_id = $2';
+    }
+    const res = await this.db.query(sql, params);
+    const row = res.rows[0] || null;
+    if (!row) return null;
+    return {
+      ...row,
+      assigned_editor_ids: this.parseJsonField(row.assigned_editor_ids, []),
+      assigned_reviewer_ids: this.parseJsonField(row.assigned_reviewer_ids, []),
+    };
   }
 
   async getVersion(versionId) {
@@ -52,6 +137,14 @@ export class WorkflowService {
 
   // --- Concurrency / Edit Leases (FR-14) ---
   async acquireEditLock(campaignId, user, correlationId) {
+    const campaign = await this.getCampaign(campaignId, user?.org_id);
+    if (!campaign) {
+      const err = new Error('Campaign does not exist.');
+      err.code = 'CAMPAIGN_NOT_FOUND';
+      err.status = 404;
+      throw err;
+    }
+
     const now = new Date();
     const expiresAt = new Date(now.getTime() + this.lockTtlSeconds * 1000).toISOString();
     const nowIso = now.toISOString();
@@ -129,6 +222,29 @@ export class WorkflowService {
   async createCampaign(user, data, correlationId) {
     assertCampaignTransition(null, 'CREATE_CAMPAIGN', user);
 
+    const role = normalizeRole(user?.role);
+    const orgId = data.org_id || user?.org_id || 'org-demo-bitloggers';
+    const teamId = data.team_id !== undefined ? data.team_id : (user?.team_id || null);
+    const isBriefRequest = role === 'client_guest' ? true : Boolean(data.is_brief_request);
+    const assignedClients = Array.isArray(user?.assigned_client_ids) ? user.assigned_client_ids : [];
+    const clientId = data.client_id || (role === 'client_guest' ? (assignedClients[0] || null) : null);
+
+    if (role === 'client_guest' && clientId && assignedClients.length > 0 && !assignedClients.includes(clientId)) {
+      throw createWorkflowError({
+        status: 403,
+        code: 'FORBIDDEN',
+        message: 'External client accounts can only submit brief requests for their assigned client workspace.',
+        event: 'CREATE_CAMPAIGN',
+      });
+    }
+
+    const clientName = data.client_name || null;
+    const assignedEditorIds = Array.isArray(data.assigned_editor_ids) ? data.assigned_editor_ids : [user.id];
+    const assignedReviewerIds = Array.isArray(data.assigned_reviewer_ids) ? data.assigned_reviewer_ids : [];
+    const clientGateEnabled = data.client_gate_enabled !== undefined
+      ? Boolean(data.client_gate_enabled)
+      : (role === 'client_guest' || Boolean(clientId));
+
     const campaignId = this.generateId('camp');
     const versionId = this.generateId('ver');
     const versionNo = 1;
@@ -145,9 +261,26 @@ export class WorkflowService {
     return await this.db.withTransaction(async (client) => {
       // 1. Insert Campaign
       await client.query(
-        `INSERT INTO campaigns (campaign_id, title, owner_id, status, current_version_id, created_at, updated_at)
-         VALUES ($1, $2, $3, 'Draft', $4, $5, $5)`,
-        [campaignId, data.title, user.id, versionId, now]
+        `INSERT INTO campaigns
+         (campaign_id, org_id, team_id, client_id, client_name, title, owner_id,
+          assigned_editor_ids, assigned_reviewer_ids, client_gate_enabled, is_brief_request,
+          status, current_version_id, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10, $11, 'Draft', $12, $13, $13)`,
+        [
+          campaignId,
+          orgId,
+          teamId,
+          clientId,
+          clientName,
+          data.title,
+          user.id,
+          JSON.stringify(assignedEditorIds),
+          JSON.stringify(assignedReviewerIds),
+          clientGateEnabled,
+          isBriefRequest,
+          versionId,
+          now
+        ]
       );
 
       // 2. Insert Initial Version Snapshot (Immutable)
@@ -182,17 +315,20 @@ export class WorkflowService {
       const auditEventId = this.generateId('evt');
       await client.query(
         `INSERT INTO audit_events 
-         (event_id, created_at, campaign_id, version_id, actor_id, actor_name, event_type, summary, details)
-         VALUES ($1, $2, $3, $4, $5, $6, 'CAMPAIGN_CREATED', $7, $8)`,
+         (event_id, org_id, created_at, campaign_id, version_id, actor_id, actor_name, event_type, summary, details)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'CAMPAIGN_CREATED', $8, $9)`,
         [
           auditEventId,
+          orgId,
           now,
           campaignId,
           versionId,
           user.id,
           user.name,
-          `Campaign "${data.title}" created with initial draft version v1.`,
-          JSON.stringify({ budget: data.budget, channel: data.channel })
+          isBriefRequest
+            ? `Client brief request "${data.title}" logged with initial draft v1.`
+            : `Campaign "${data.title}" created with initial draft version v1.`,
+          JSON.stringify({ budget: data.budget, channel: data.channel, client_id: clientId, is_brief_request: isBriefRequest })
         ]
       );
 
@@ -225,6 +361,14 @@ export class WorkflowService {
 
       return {
         campaign_id: campaignId,
+        org_id: orgId,
+        team_id: teamId,
+        client_id: clientId,
+        client_name: clientName,
+        assigned_editor_ids: assignedEditorIds,
+        assigned_reviewer_ids: assignedReviewerIds,
+        client_gate_enabled: clientGateEnabled,
+        is_brief_request: isBriefRequest,
         title: data.title,
         owner_id: user.id,
         owner_name: user.name,
@@ -239,7 +383,7 @@ export class WorkflowService {
 
   // --- Campaign Update / Revisions (FR-02, FR-06, FR-14) ---
   async updateCampaign(campaignId, user, data, { expectedVersion, correlationId } = {}) {
-    const campaign = await this.getCampaign(campaignId);
+    const campaign = await this.getCampaign(campaignId, user?.org_id);
     if (!campaign) {
       const err = new Error('Campaign does not exist.');
       err.code = 'CAMPAIGN_NOT_FOUND';
@@ -355,10 +499,11 @@ export class WorkflowService {
       const auditEventId = this.generateId('evt');
       await client.query(
         `INSERT INTO audit_events 
-         (event_id, created_at, campaign_id, version_id, actor_id, actor_name, event_type, summary, details)
-         VALUES ($1, $2, $3, $4, $5, $6, 'VERSION_CREATED', $7, $8)`,
+         (event_id, org_id, created_at, campaign_id, version_id, actor_id, actor_name, event_type, summary, details)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'VERSION_CREATED', $8, $9)`,
         [
           auditEventId,
+          campaign.org_id || user?.org_id || 'org-demo-bitloggers',
           now,
           campaignId,
           newVersionId,
@@ -410,7 +555,7 @@ export class WorkflowService {
 
   // --- Campaign Submission (FR-03, FR-16) ---
   async submitCampaign(campaignId, user, { idempotencyKey, correlationId } = {}) {
-    const campaign = await this.getCampaign(campaignId);
+    const campaign = await this.getCampaign(campaignId, user?.org_id);
     if (!campaign) {
       const err = new Error('Campaign does not exist.');
       err.code = 'CAMPAIGN_NOT_FOUND';
@@ -418,12 +563,8 @@ export class WorkflowService {
       throw err;
     }
 
-    if (campaign.owner_id !== user.id && user.role !== 'admin') {
-      const err = new Error('Only the campaign owner can submit this proposal.');
-      err.code = 'FORBIDDEN';
-      err.status = 403;
-      throw err;
-    }
+    // Enforce lifecycle & 7-role RBAC early (owner, assigned editors, or manager/admin+)
+    assertCampaignTransition(campaign.status, 'SUBMIT_FOR_REVIEW', user, campaign);
 
     const requestPayload = { campaignId, userId: user.id, versionId: campaign.current_version_id };
     const requestHash = this.hashPayload(requestPayload);
@@ -486,12 +627,14 @@ export class WorkflowService {
 
       // 2. TimescaleDB Hypertable: Audit Trail
       const auditEventId = this.generateId('evt');
+      const campaignOrgId = campaign.org_id || user?.org_id || 'org-demo-bitloggers';
       await client.query(
         `INSERT INTO audit_events 
-         (event_id, created_at, campaign_id, version_id, actor_id, actor_name, event_type, summary, details)
-         VALUES ($1, $2, $3, $4, $5, $6, 'CAMPAIGN_SUBMITTED', $7, $8)`,
+         (event_id, org_id, created_at, campaign_id, version_id, actor_id, actor_name, event_type, summary, details)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'CAMPAIGN_SUBMITTED', $8, $9)`,
         [
           auditEventId,
+          campaignOrgId,
           now,
           campaignId,
           campaign.current_version_id,
@@ -502,10 +645,26 @@ export class WorkflowService {
         ]
       );
 
-      // 3. Queue Notification in Transactional Outbox
+      // 3. Queue Notification in Transactional Outbox (resolve reviewers dynamically within org)
+      const reviewerRes = await client.query(
+        `SELECT DISTINCT u.user_id
+         FROM users u
+         LEFT JOIN org_memberships m ON u.user_id = m.user_id AND m.org_id = $1 AND m.status = 'active'
+         WHERE u.user_id != $2
+           AND (
+             m.role IN ('reviewer', 'org_owner', 'org_admin', 'workspace_manager')
+             OR (m.membership_id IS NULL AND u.role IN ('reviewer', 'admin'))
+           )`,
+        [campaignOrgId, user.id]
+      );
+      const assignedReviewers = Array.isArray(campaign.assigned_reviewer_ids) ? campaign.assigned_reviewer_ids : [];
+      const dynamicRecipients = Array.from(new Set([
+        ...assignedReviewers.filter((id) => id !== user.id),
+        ...reviewerRes.rows.map((r) => r.user_id),
+      ]));
       const outboxId = this.generateId('outbox');
       const outboxPayload = {
-        recipients: ['usr-reviewer-1', 'usr-reviewer-2'],
+        recipients: dynamicRecipients.length > 0 ? dynamicRecipients : ['usr-reviewer-1', 'usr-reviewer-2'],
         campaign_id: campaignId,
         version_id: campaign.current_version_id,
         title: 'Campaign Submitted For Review',
@@ -515,9 +674,9 @@ export class WorkflowService {
 
       await client.query(
         `INSERT INTO outbox_events 
-         (event_id, event_type, payload, status, created_at)
-         VALUES ($1, 'APPROVAL_REQUESTED', $2, 'PENDING', $3)`,
-        [outboxId, JSON.stringify(outboxPayload), now]
+         (event_id, org_id, event_type, payload, status, created_at)
+         VALUES ($1, $2, 'APPROVAL_REQUESTED', $3, 'PENDING', $4)`,
+        [outboxId, campaignOrgId, JSON.stringify(outboxPayload), now]
       );
 
       const responseData = {
@@ -555,14 +714,7 @@ export class WorkflowService {
   // --- Review Decisions (FR-01, FR-04, FR-05, FR-06) ---
   // Atomic commit: Decision + State Change + TimescaleDB Audit + Outbox Notification
   async makeDecision(campaignId, reviewer, { versionId, decision, reason, policyRef, correlationId } = {}) {
-    if (reviewer.role !== 'reviewer' && reviewer.role !== 'admin') {
-      const err = new Error('Only reviewers can record approval decisions.');
-      err.code = 'FORBIDDEN';
-      err.status = 403;
-      throw err;
-    }
-
-    const campaign = await this.getCampaign(campaignId);
+    const campaign = await this.getCampaign(campaignId, reviewer?.org_id);
     if (!campaign) {
       const err = new Error('Campaign does not exist.');
       err.code = 'CAMPAIGN_NOT_FOUND';
@@ -584,6 +736,14 @@ export class WorkflowService {
       });
 
       const err = new Error('Self-approval violation: You cannot approve or review a campaign you created.');
+      err.code = 'FORBIDDEN';
+      err.status = 403;
+      throw err;
+    }
+
+    const reviewerRole = normalizeRole(reviewer?.role);
+    if (!['org_owner', 'org_admin', 'workspace_manager', 'reviewer', 'client_guest'].includes(reviewerRole)) {
+      const err = new Error('Your role does not have approval gate permissions.');
       err.code = 'FORBIDDEN';
       err.status = 403;
       throw err;
@@ -636,7 +796,11 @@ export class WorkflowService {
       throw err;
     }
 
-    assertCampaignTransition(campaign.status, decisionEvent, reviewer, campaign);
+    const spendCeilingUsd = await this._getOrgSpendCeiling(campaign.org_id || reviewer?.org_id);
+    assertCampaignTransition(campaign.status, decisionEvent, reviewer, campaign, {
+      spendCeilingUsd,
+      campaignBudget: targetVersion.budget,
+    });
 
     const decisionId = this.generateId('dec');
     const now = new Date().toISOString();
@@ -674,12 +838,14 @@ export class WorkflowService {
 
       // 3. TimescaleDB Hypertable: Append-only Audit Trail
       const auditEventId = this.generateId('evt');
+      const campaignOrgId = campaign.org_id || reviewer?.org_id || 'org-demo-bitloggers';
       await client.query(
         `INSERT INTO audit_events 
-         (event_id, created_at, campaign_id, version_id, actor_id, actor_name, event_type, summary, details)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+         (event_id, org_id, created_at, campaign_id, version_id, actor_id, actor_name, event_type, summary, details)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
         [
           auditEventId,
+          campaignOrgId,
           now,
           campaignId,
           versionId,
@@ -727,9 +893,9 @@ export class WorkflowService {
 
       await client.query(
         `INSERT INTO outbox_events 
-         (event_id, event_type, payload, status, created_at)
-         VALUES ($1, $2, $3, 'PENDING', $4)`,
-        [outboxId, eventType, JSON.stringify(outboxPayload), now]
+         (event_id, org_id, event_type, payload, status, created_at)
+         VALUES ($1, $2, $3, $4, 'PENDING', $5)`,
+        [outboxId, campaignOrgId, eventType, JSON.stringify(outboxPayload), now]
       );
 
       await this.diagnostics.log({
@@ -759,18 +925,11 @@ export class WorkflowService {
   // --- Campaign Scheduling (FR-07, FR-08) ---
   // Atomic validation: Current Approved Version + Conflict Detection inside transaction
   async scheduleCampaign(campaignId, user, { versionId, channel, startsAt, endsAt, correlationId } = {}) {
-    const campaign = await this.getCampaign(campaignId);
+    const campaign = await this.getCampaign(campaignId, user?.org_id);
     if (!campaign) {
       const err = new Error('Campaign does not exist.');
       err.code = 'CAMPAIGN_NOT_FOUND';
       err.status = 404;
-      throw err;
-    }
-
-    if (campaign.owner_id !== user.id && user.role !== 'admin') {
-      const err = new Error('Only the campaign owner can schedule this campaign.');
-      err.code = 'FORBIDDEN';
-      err.status = 403;
       throw err;
     }
 
@@ -785,6 +944,8 @@ export class WorkflowService {
         allowedFrom: ['Approved', 'Scheduled'],
       });
     }
+
+    assertCampaignTransition(campaign.status, 'SCHEDULE_FLIGHT', user, campaign);
 
     const start = new Date(startsAt);
     const end = new Date(endsAt);
@@ -846,17 +1007,19 @@ export class WorkflowService {
         throw err;
       }
 
-      // 3. Calendar Conflict Detection (FR-08)
+      // 3. Calendar Conflict Detection (FR-08) scoped per organization
+      const campaignOrgId = campaign.org_id || user?.org_id || 'org-demo-bitloggers';
       const conflictRes = await client.query(
         `SELECT s.*, c.title 
          FROM schedules s 
          JOIN campaigns c ON s.campaign_id = c.campaign_id 
          WHERE s.channel = $1 
+           AND s.org_id = $2
            AND s.status = 'ACTIVE' 
-           AND s.campaign_id != $2
-           AND s.starts_at < $3 
-           AND s.ends_at > $4`,
-        [channel, campaignId, end.toISOString(), start.toISOString()]
+           AND s.campaign_id != $3
+           AND s.starts_at < $4 
+           AND s.ends_at > $5`,
+        [channel, campaignOrgId, campaignId, end.toISOString(), start.toISOString()]
       );
 
       if (conflictRes.rows.length > 0) {
@@ -879,9 +1042,9 @@ export class WorkflowService {
       // 5. Insert Schedule Record
       await client.query(
         `INSERT INTO schedules 
-         (schedule_id, campaign_id, version_id, decision_id, channel, starts_at, ends_at, status, created_by, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'ACTIVE', $8, $9)`,
-        [scheduleId, campaignId, versionId, decision.decision_id, channel, start.toISOString(), end.toISOString(), user.id, now]
+         (schedule_id, org_id, campaign_id, version_id, decision_id, channel, starts_at, ends_at, status, created_by, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'ACTIVE', $9, $10)`,
+        [scheduleId, campaignOrgId, campaignId, versionId, decision.decision_id, channel, start.toISOString(), end.toISOString(), user.id, now]
       );
 
       // 5. Update Campaign State
@@ -896,10 +1059,11 @@ export class WorkflowService {
       const auditEventId = this.generateId('evt');
       await client.query(
         `INSERT INTO audit_events 
-         (event_id, created_at, campaign_id, version_id, actor_id, actor_name, event_type, summary, details)
-         VALUES ($1, $2, $3, $4, $5, $6, 'CAMPAIGN_SCHEDULED', $7, $8)`,
+         (event_id, org_id, created_at, campaign_id, version_id, actor_id, actor_name, event_type, summary, details)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'CAMPAIGN_SCHEDULED', $8, $9)`,
         [
           auditEventId,
+          campaignOrgId,
           now,
           campaignId,
           versionId,
@@ -914,10 +1078,11 @@ export class WorkflowService {
       const outboxId = this.generateId('outbox');
       await client.query(
         `INSERT INTO outbox_events 
-         (event_id, event_type, payload, status, created_at)
-         VALUES ($1, 'CAMPAIGN_SCHEDULED', $2, 'PENDING', $3)`,
+         (event_id, org_id, event_type, payload, status, created_at)
+         VALUES ($1, $2, 'CAMPAIGN_SCHEDULED', $3, 'PENDING', $4)`,
         [
           outboxId,
+          campaignOrgId,
           JSON.stringify({
             recipients: [campaign.owner_id, decision.reviewer_id],
             campaign_id: campaignId,
@@ -954,7 +1119,7 @@ export class WorkflowService {
   }
 
   async unscheduleCampaign(campaignId, user, { correlationId = null } = {}) {
-    const campaign = await this.getCampaign(campaignId);
+    const campaign = await this.getCampaign(campaignId, user?.org_id);
     if (!campaign) {
       const err = new Error('Campaign does not exist.');
       err.code = 'CAMPAIGN_NOT_FOUND';
@@ -965,6 +1130,7 @@ export class WorkflowService {
     assertCampaignTransition(campaign.status, 'UNSCHEDULE_FLIGHT', user, campaign);
 
     const now = new Date().toISOString();
+    const campaignOrgId = campaign.org_id || user?.org_id || 'org-demo-bitloggers';
     return await this.db.withTransaction(async (client) => {
       const cancelRes = await client.query(
         `UPDATE schedules SET status = 'CANCELLED' WHERE campaign_id = $1 AND status = 'ACTIVE'`,
@@ -978,10 +1144,11 @@ export class WorkflowService {
 
       await client.query(
         `INSERT INTO audit_events 
-         (event_id, created_at, campaign_id, version_id, actor_id, actor_name, event_type, summary, details)
-         VALUES ($1, $2, $3, $4, $5, $6, 'CAMPAIGN_UNSCHEDULED', $7, $8)`,
+         (event_id, org_id, created_at, campaign_id, version_id, actor_id, actor_name, event_type, summary, details)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'CAMPAIGN_UNSCHEDULED', $8, $9)`,
         [
           this.generateId('evt'),
+          campaignOrgId,
           now,
           campaignId,
           campaign.current_version_id,
@@ -1009,7 +1176,7 @@ export class WorkflowService {
   }
 
   async completeCampaign(campaignId, user, { correlationId = null } = {}) {
-    const campaign = await this.getCampaign(campaignId);
+    const campaign = await this.getCampaign(campaignId, user?.org_id);
     if (!campaign) {
       const err = new Error('Campaign does not exist.');
       err.code = 'CAMPAIGN_NOT_FOUND';
@@ -1020,6 +1187,7 @@ export class WorkflowService {
     assertCampaignTransition(campaign.status, 'COMPLETE_CAMPAIGN', user, campaign);
 
     const now = new Date().toISOString();
+    const campaignOrgId = campaign.org_id || user?.org_id || 'org-demo-bitloggers';
     return await this.db.withTransaction(async (client) => {
       await client.query(
         `UPDATE campaigns SET status = 'Completed', updated_at = $1 WHERE campaign_id = $2`,
@@ -1028,10 +1196,11 @@ export class WorkflowService {
 
       await client.query(
         `INSERT INTO audit_events 
-         (event_id, created_at, campaign_id, version_id, actor_id, actor_name, event_type, summary, details)
-         VALUES ($1, $2, $3, $4, $5, $6, 'CAMPAIGN_COMPLETED', $7, $8)`,
+         (event_id, org_id, created_at, campaign_id, version_id, actor_id, actor_name, event_type, summary, details)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'CAMPAIGN_COMPLETED', $8, $9)`,
         [
           this.generateId('evt'),
+          campaignOrgId,
           now,
           campaignId,
           campaign.current_version_id,
@@ -1068,15 +1237,24 @@ export class WorkflowService {
 
   // --- Campaign Details & Queries ---
   async getCampaignDetails(campaignId, { user = null } = {}) {
-    const campaignRes = await this.db.query(
-      `SELECT c.*, u.name as owner_name, u.email as owner_email
+    const params = [campaignId];
+    let sql = `SELECT c.*, u.name as owner_name, u.email as owner_email
        FROM campaigns c 
        JOIN users u ON c.owner_id = u.user_id 
-       WHERE c.campaign_id = $1`,
-      [campaignId]
-    );
+       WHERE c.campaign_id = $1`;
+    if (user?.org_id) {
+      params.push(user.org_id);
+      sql += ' AND c.org_id = $2';
+    }
+    const campaignRes = await this.db.query(sql, params);
     const campaign = campaignRes.rows[0];
     if (!campaign) return null;
+    if (user && !this._canUserViewCampaign(campaign, user)) {
+      const err = new Error('External guest account is not assigned to this campaign or client.');
+      err.code = 'FORBIDDEN';
+      err.status = 403;
+      throw err;
+    }
 
     const curVerRes = await this.db.query(
       'SELECT * FROM campaign_versions WHERE version_id = $1',
@@ -1121,10 +1299,18 @@ export class WorkflowService {
     const curDecisionRow = versionsRes.rows.find(
       (v) => v.version_id === campaign.current_version_id && v.decision_type
     ) || null;
+    const spendCeilingUsd = await this._getOrgSpendCeiling(campaign.org_id || user?.org_id);
+    const parsedCampaign = {
+      ...campaign,
+      assigned_editor_ids: this.parseJsonField(campaign.assigned_editor_ids, []),
+      assigned_reviewer_ids: this.parseJsonField(campaign.assigned_reviewer_ids, []),
+      budget: curVer?.budget !== undefined ? Number(curVer.budget) : 0,
+    };
     const capabilities = user
-      ? evaluateCampaignCapabilities(campaign, user, {
+      ? evaluateCampaignCapabilities(parsedCampaign, user, {
           activeLock,
           currentVersionDecision: curDecisionRow,
+          spendCeilingUsd,
         })
       : null;
 
@@ -1142,7 +1328,7 @@ export class WorkflowService {
     } : null;
 
     return {
-      ...campaign,
+      ...parsedCampaign,
       active_lock: activeLock,
       ...(capabilities ? { capabilities, valid_transitions: capabilities.valid_transitions } : {}),
       currentVersion: verObj,
@@ -1163,7 +1349,7 @@ export class WorkflowService {
     };
   }
 
-  async listCampaigns({ status, channel, owner_id, user = null } = {}) {
+  async listCampaigns({ status, channel, owner_id, client_id, user = null } = {}) {
     let sql = `
       SELECT c.*, u.name as owner_name, v.version_no, v.channel, v.budget, v.objective, v.target_audience, v.kpi_projected,
              v.financials, v.compliance, v.ad_network, v.creatives, v.flight_phases,
@@ -1179,6 +1365,10 @@ export class WorkflowService {
     const params = [];
     const conditions = [];
 
+    if (user?.org_id) {
+      params.push(user.org_id);
+      conditions.push(`c.org_id = $${params.length}`);
+    }
     if (status && status !== 'All') {
       params.push(status);
       conditions.push(`c.status = $${params.length}`);
@@ -1191,6 +1381,10 @@ export class WorkflowService {
       params.push(owner_id);
       conditions.push(`c.owner_id = $${params.length}`);
     }
+    if (client_id) {
+      params.push(client_id);
+      conditions.push(`c.client_id = $${params.length}`);
+    }
 
     if (conditions.length > 0) {
       sql += ' WHERE ' + conditions.join(' AND ');
@@ -1198,8 +1392,13 @@ export class WorkflowService {
 
     sql += ' ORDER BY c.updated_at DESC';
 
+    const spendCeilingUsd = await this._getOrgSpendCeiling(user?.org_id);
     const res = await this.db.query(sql, params);
-    return res.rows.map(row => {
+    return res.rows
+      .filter((row) => this._canUserViewCampaign(row, user))
+      .map(row => {
+      const assignedEditorIds = this.parseJsonField(row.assigned_editor_ids, []);
+      const assignedReviewerIds = this.parseJsonField(row.assigned_reviewer_ids, []);
       const rawLock = row.lock_user_id
         ? {
             campaign_id: row.campaign_id,
@@ -1222,10 +1421,17 @@ export class WorkflowService {
       const curDecision = row.cur_decision_type
         ? { version_id: row.current_version_id, decision_type: row.cur_decision_type }
         : null;
+      const campaignWithMeta = {
+        ...row,
+        assigned_editor_ids: assignedEditorIds,
+        assigned_reviewer_ids: assignedReviewerIds,
+        budget: Number(row.budget || 0),
+      };
       const capabilities = user
-        ? evaluateCampaignCapabilities(row, user, {
+        ? evaluateCampaignCapabilities(campaignWithMeta, user, {
             activeLock,
             currentVersionDecision: curDecision,
+            spendCeilingUsd,
           })
         : null;
 
@@ -1248,6 +1454,14 @@ export class WorkflowService {
 
       return {
         campaign_id: row.campaign_id,
+        org_id: row.org_id || 'org-demo-bitloggers',
+        team_id: row.team_id || null,
+        client_id: row.client_id || null,
+        client_name: row.client_name || null,
+        assigned_editor_ids: assignedEditorIds,
+        assigned_reviewer_ids: assignedReviewerIds,
+        client_gate_enabled: Boolean(row.client_gate_enabled),
+        is_brief_request: Boolean(row.is_brief_request),
         title: row.title,
         owner_id: row.owner_id,
         owner_name: row.owner_name,
@@ -1264,24 +1478,35 @@ export class WorkflowService {
   }
 
   // --- Calendar & Schedules (FR-07, FR-08) ---
-  async getCalendarEvents() {
-    const res = await this.db.query(
-      `SELECT s.*, c.title, c.status as campaign_status, u.name as owner_name, v.version_no, v.budget
+  async getCalendarEvents({ user = null } = {}) {
+    const params = [];
+    let sql = `SELECT s.*, c.title, c.status as campaign_status, c.org_id, c.client_id, c.owner_id, c.assigned_reviewer_ids,
+              u.name as owner_name, v.version_no, v.budget
        FROM schedules s
        JOIN campaigns c ON s.campaign_id = c.campaign_id
        JOIN users u ON c.owner_id = u.user_id
        JOIN campaign_versions v ON s.version_id = v.version_id
-       WHERE s.status = 'ACTIVE'
-       ORDER BY s.starts_at ASC`
-    );
-    return res.rows.map(row => ({
-      ...row,
-      budget: Number(row.budget)
-    }));
+       WHERE s.status = 'ACTIVE'`;
+    if (user?.org_id) {
+      params.push(user.org_id);
+      sql += ` AND c.org_id = $${params.length}`;
+    }
+    sql += ` ORDER BY s.starts_at ASC`;
+    const res = await this.db.query(sql, params);
+    return res.rows
+      .filter((row) => this._canUserViewCampaign(row, user))
+      .map(row => ({
+        ...row,
+        budget: Number(row.budget)
+      }));
   }
 
   // --- TimescaleDB Hypertable Queries (FR-15) ---
-  async getAuditTrail(campaignId) {
+  async getAuditTrail(campaignId, { user = null } = {}) {
+    const campaign = await this.getCampaign(campaignId, user?.org_id);
+    if (!campaign || (user && !this._canUserViewCampaign(campaign, user))) {
+      return [];
+    }
     const res = await this.db.query(
       `SELECT * FROM audit_events 
        WHERE campaign_id = $1 
@@ -1292,7 +1517,11 @@ export class WorkflowService {
   }
 
   // --- TimescaleDB Hypertable Version History (FR-06) ---
-  async getVersionHistory(campaignId) {
+  async getVersionHistory(campaignId, { user = null } = {}) {
+    const campaign = await this.getCampaign(campaignId, user?.org_id);
+    if (!campaign || (user && !this._canUserViewCampaign(campaign, user))) {
+      return [];
+    }
     const res = await this.db.query(
       `SELECT h.*, d.decision_type, d.reason as decision_reason, u.name as reviewer_name
        FROM campaign_version_history h
@@ -1306,7 +1535,18 @@ export class WorkflowService {
   }
 
   // --- Collaboration: Discussions & Mentions (FR-12) ---
-  async getCollaborators(campaignId) {
+  async getCollaborators(campaignId, { user = null } = {}) {
+    if (user?.org_id) {
+      const res = await this.db.query(
+        `SELECT u.user_id, u.name, COALESCE(m.role, u.role) as role, u.email, m.team_id
+         FROM users u
+         JOIN org_memberships m ON u.user_id = m.user_id
+         WHERE m.org_id = $1 AND m.status = 'active'
+         ORDER BY u.name ASC`,
+        [user.org_id]
+      );
+      return res.rows;
+    }
     const res = await this.db.query(
       `SELECT user_id, name, role, email FROM users ORDER BY name ASC`
     );
@@ -1314,6 +1554,16 @@ export class WorkflowService {
   }
 
   async getDiscussions(campaignId, { versionId, user } = {}) {
+    if (user) {
+      const campaign = await this.getCampaign(campaignId, user?.org_id);
+      if (!campaign || !this._canUserViewCampaign(campaign, user)) {
+        const err = new Error('Campaign not found or access denied.');
+        err.code = campaign ? 'FORBIDDEN' : 'CAMPAIGN_NOT_FOUND';
+        err.status = campaign ? 403 : 404;
+        throw err;
+      }
+    }
+
     let sql = `
       SELECT d.*, u.name as author_name, u.role as author_role, u.email as author_email,
              v.version_no as anchored_version_no
@@ -1329,9 +1579,11 @@ export class WorkflowService {
       sql += ` AND d.version_id = $${params.length}`;
     }
 
-    // Privacy rule (ADR-008 / F-15):
-    // Marketers cannot see is_internal_only notes created by reviewers
-    if (user && user.role === 'marketer') {
+    // Internal-only notes & agency chat matrix:
+    // org_owner, org_admin, workspace_manager, contributor, reviewer, stakeholder can view;
+    // client_guest is strictly BLOCKED.
+    const orgCaps = user ? evaluateOrgCapabilities(user) : null;
+    if (orgCaps && !orgCaps.can_view_internal_notes) {
       sql += ` AND d.is_internal_only = FALSE`;
     }
 
@@ -1348,6 +1600,22 @@ export class WorkflowService {
     if (!content || content.trim().length === 0) {
       throw new Error('Message content cannot be blank.');
     }
+
+    const campaign = await this.getCampaign(campaignId, user?.org_id);
+    if (!campaign) {
+      const err = new Error('Campaign does not exist.');
+      err.code = 'CAMPAIGN_NOT_FOUND';
+      err.status = 404;
+      throw err;
+    }
+    if (!this._canUserViewCampaign(campaign, user)) {
+      const err = new Error('External guest account cannot comment on an unassigned campaign.');
+      err.code = 'FORBIDDEN';
+      err.status = 403;
+      throw err;
+    }
+
+    const orgCaps = evaluateOrgCapabilities(user);
     const messageId = this.generateId('msg');
     const now = new Date().toISOString();
 
@@ -1367,6 +1635,23 @@ export class WorkflowService {
       }
     }
 
+    // Enforce RBAC for internal notes vs client-visible comments
+    if (isInternalOnly) {
+      if (!orgCaps.can_post_internal_notes) {
+        throw createWorkflowError({
+          status: 403,
+          code: 'INTERNAL_NOTES_FORBIDDEN',
+          message: 'Your role does not allow posting internal-only agency notes.',
+        });
+      }
+    } else if (!orgCaps.can_post_client_comments) {
+      throw createWorkflowError({
+        status: 403,
+        code: 'READ_ONLY_STAKEHOLDER',
+        message: 'Read-only stakeholders cannot post comments.',
+      });
+    }
+
     // 2. Verify version anchor if provided
     let versionNo = null;
     if (versionId) {
@@ -1379,26 +1664,31 @@ export class WorkflowService {
       }
     }
 
-    // 3. Marketers cannot create internal-only notes
-    if (isInternalOnly && user.role === 'marketer') {
-      isInternalOnly = false;
-    }
-
-    // 4. Extract @mentions
-    const allUsersRes = await this.db.query(`SELECT user_id, name, role FROM users`);
+    // 3. Extract @mentions (scoped to org, never notifying external guests on internal-only notes)
+    const campaignOrgId = campaign.org_id || user?.org_id || 'org-demo-bitloggers';
+    const allUsersRes = await this.db.query(
+      `SELECT u.user_id, u.name, COALESCE(m.role, u.role) as role
+       FROM users u
+       LEFT JOIN org_memberships m ON u.user_id = m.user_id AND m.org_id = $1 AND m.status = 'active'`,
+      [campaignOrgId]
+    );
     const allUsers = allUsersRes.rows;
     const mentionedUserIds = [];
 
     const lowerContent = content.toLowerCase();
     for (const u of allUsers) {
+      const targetRole = normalizeRole(u.role);
+      if (isInternalOnly && targetRole === 'client_guest') {
+        continue;
+      }
       const firstName = u.name.split(' ')[0].toLowerCase();
       const fullName = u.name.toLowerCase();
       if (
         lowerContent.includes(`@${fullName}`) ||
         lowerContent.includes(`@${firstName}`) ||
         lowerContent.includes(`@${u.user_id.toLowerCase()}`) ||
-        (u.role === 'reviewer' && lowerContent.includes('@reviewer')) ||
-        (u.role === 'marketer' && lowerContent.includes('@marketer'))
+        (targetRole === 'reviewer' && lowerContent.includes('@reviewer')) ||
+        (targetRole === 'contributor' && (lowerContent.includes('@marketer') || lowerContent.includes('@contributor')))
       ) {
         if (!mentionedUserIds.includes(u.user_id) && u.user_id !== user.id) {
           mentionedUserIds.push(u.user_id);
@@ -1406,15 +1696,16 @@ export class WorkflowService {
       }
     }
 
-    // 5. Insert into discussions
+    // 4. Insert into discussions
     await this.db.query(
       `INSERT INTO discussions (
-        message_id, campaign_id, user_id, content, parent_message_id,
+        message_id, org_id, campaign_id, user_id, content, parent_message_id,
         version_id, version_no, mentions, is_internal_only, created_at
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
       [
         messageId,
+        campaignOrgId,
         campaignId,
         user.id,
         content.trim(),
@@ -1422,20 +1713,21 @@ export class WorkflowService {
         versionId || null,
         versionNo,
         JSON.stringify(mentionedUserIds),
-        isInternalOnly,
+        Boolean(isInternalOnly),
         now
       ]
     );
 
-    // 6. Dispatch notifications to mentioned users
+    // 5. Dispatch notifications to mentioned users
     for (const recipientId of mentionedUserIds) {
       const notifId = this.generateId('notif');
       const snippet = content.length > 70 ? `${content.substring(0, 67)}...` : content;
       await this.db.query(
-        `INSERT INTO notifications (notification_id, recipient_id, campaign_id, event_type, title, body, is_read, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        `INSERT INTO notifications (notification_id, org_id, recipient_id, campaign_id, event_type, title, body, is_read, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
         [
           notifId,
+          campaignOrgId,
           recipientId,
           campaignId,
           'MENTION',
@@ -1464,15 +1756,47 @@ export class WorkflowService {
   }
 
   // --- Analytics & 5 KPIs with TimescaleDB time_bucket (FR-09) ---
-  async getAnalytics({ channel, startDate, endDate, bucketInterval = '1 day' } = {}) {
+  async getAnalytics({ channel, startDate, endDate, bucketInterval = '1 day', user = null } = {}) {
+    const orgCaps = user ? evaluateOrgCapabilities(user) : null;
+    if (orgCaps && !orgCaps.can_view_cross_client_analytics) {
+      throw createWorkflowError({
+        status: 403,
+        code: 'ANALYTICS_FORBIDDEN',
+        message: normalizeRole(user?.role) === 'client_guest'
+          ? 'External client accounts cannot access cross-client analytics and margins.'
+          : 'Your role does not have cross-client analytics and margins access.',
+      });
+    }
+
     const now = new Date();
     const end = endDate ? new Date(endDate) : now;
     const start = startDate ? new Date(startDate) : new Date(now.getTime() - 30 * 86400000);
 
     const channelFilter = (channel && channel !== 'All') ? channel : null;
 
+    const params = [];
+    const campaignConds = [];
+    if (user?.org_id) {
+      params.push(user.org_id);
+      campaignConds.push(`c.org_id = $${params.length}`);
+    }
+    if (channelFilter) {
+      params.push(channelFilter);
+      campaignConds.push(`v.channel = $${params.length}`);
+    }
+    if (orgCaps?.analytics_scope === 'assigned_clients') {
+      const assignedClients = Array.isArray(user?.assigned_client_ids) ? user.assigned_client_ids : [];
+      if (assignedClients.length === 0) {
+        campaignConds.push('1 = 0');
+      } else {
+        params.push(assignedClients);
+        campaignConds.push(`c.client_id = ANY($${params.length}::text[])`);
+      }
+    }
+    const whereCampaignSql = campaignConds.length > 0 ? `WHERE ${campaignConds.join(' AND ')}` : '';
+
     // 1. Channel breakdown & totals
-    let sql = `
+    const sql = `
       SELECT v.channel, COUNT(c.campaign_id) as total_campaigns, SUM(v.budget) as total_budget,
              AVG((v.kpi_projected->>'conversionRate')::numeric) as avg_conv_rate,
              AVG((v.kpi_projected->>'ctr')::numeric) as avg_ctr,
@@ -1481,13 +1805,9 @@ export class WorkflowService {
              AVG((v.kpi_projected->>'aov')::numeric) as avg_aov
       FROM campaigns c
       JOIN campaign_versions v ON c.current_version_id = v.version_id
+      ${whereCampaignSql}
+      GROUP BY v.channel
     `;
-    const params = [];
-    if (channelFilter) {
-      params.push(channelFilter);
-      sql += ' WHERE v.channel = $1';
-    }
-    sql += ' GROUP BY v.channel';
 
     const res = await this.db.query(sql, params);
 
@@ -1501,52 +1821,87 @@ export class WorkflowService {
              COALESCE(AVG((v.kpi_projected->>'aov')::numeric), 110.0) as avg_aov
       FROM campaigns c
       JOIN campaign_versions v ON c.current_version_id = v.version_id
-      ${channelFilter ? 'WHERE v.channel = $1' : ''}
-    `, channelFilter ? [channelFilter] : []);
+      ${whereCampaignSql}
+    `, params);
 
     const summary = overallRes.rows[0];
 
-    // Query actual volume and formulaic rates from kpi_metric_snapshots
+    // Query actual volume and formulaic rates from kpi_metric_snapshots (tenant + client scoped)
+    const snapParams = [start.toISOString(), end.toISOString()];
+    const snapConds = ['k.recorded_at >= $1', 'k.recorded_at <= $2'];
+    if (user?.org_id) {
+      snapParams.push(user.org_id);
+      snapConds.push(`k.org_id = $${snapParams.length}`);
+    }
+    if (channelFilter) {
+      snapParams.push(channelFilter);
+      snapConds.push(`k.channel = $${snapParams.length}`);
+    }
+    let snapJoin = '';
+    if (orgCaps?.analytics_scope === 'assigned_clients') {
+      snapJoin = 'JOIN campaigns c ON k.campaign_id = c.campaign_id';
+      const assignedClients = Array.isArray(user?.assigned_client_ids) ? user.assigned_client_ids : [];
+      if (assignedClients.length === 0) {
+        snapConds.push('1 = 0');
+      } else {
+        snapParams.push(assignedClients);
+        snapConds.push(`c.client_id = ANY($${snapParams.length}::text[])`);
+      }
+    }
+
     const actualSnapshotsRes = await this.db.query(`
       SELECT 
-        COALESCE(SUM(impressions), 0)::numeric as total_impressions,
-        COALESCE(SUM(clicks), 0)::numeric as total_clicks,
-        COALESCE(SUM(spend), 0)::numeric as total_spend,
-        COALESCE(SUM(conversions), 0)::numeric as total_conversions,
-        COALESCE(SUM(revenue), 0)::numeric as total_revenue,
-        CASE WHEN SUM(impressions) > 0 THEN ROUND((SUM(clicks)::numeric / SUM(impressions)::numeric) * 100, 2) ELSE 5.2 END as actual_ctr,
-        CASE WHEN SUM(clicks) > 0 THEN ROUND((SUM(conversions)::numeric / SUM(clicks)::numeric) * 100, 2) ELSE 4.8 END as actual_conv,
-        CASE WHEN SUM(conversions) > 0 THEN ROUND((SUM(spend)::numeric / SUM(conversions)::numeric), 2) ELSE 21.0 END as actual_cpa,
-        CASE WHEN SUM(spend) > 0 THEN ROUND((SUM(revenue)::numeric / SUM(spend)::numeric), 2) ELSE 5.0 END as actual_roi,
-        CASE WHEN SUM(conversions) > 0 THEN ROUND((SUM(revenue)::numeric / SUM(conversions)::numeric), 2) ELSE 140.0 END as actual_aov
-      FROM kpi_metric_snapshots
-      WHERE recorded_at >= $1 AND recorded_at <= $2
-      ${channelFilter ? 'AND channel = $3' : ''}
-    `, channelFilter ? [start.toISOString(), end.toISOString(), channelFilter] : [start.toISOString(), end.toISOString()]);
+        COALESCE(SUM(k.impressions), 0)::numeric as total_impressions,
+        COALESCE(SUM(k.clicks), 0)::numeric as total_clicks,
+        COALESCE(SUM(k.spend), 0)::numeric as total_spend,
+        COALESCE(SUM(k.conversions), 0)::numeric as total_conversions,
+        COALESCE(SUM(k.revenue), 0)::numeric as total_revenue,
+        CASE WHEN SUM(k.impressions) > 0 THEN ROUND((SUM(k.clicks)::numeric / SUM(k.impressions)::numeric) * 100, 2) ELSE 5.2 END as actual_ctr,
+        CASE WHEN SUM(k.clicks) > 0 THEN ROUND((SUM(k.conversions)::numeric / SUM(k.clicks)::numeric) * 100, 2) ELSE 4.8 END as actual_conv,
+        CASE WHEN SUM(k.conversions) > 0 THEN ROUND((SUM(k.spend)::numeric / SUM(k.conversions)::numeric), 2) ELSE 21.0 END as actual_cpa,
+        CASE WHEN SUM(k.spend) > 0 THEN ROUND((SUM(k.revenue)::numeric / SUM(k.spend)::numeric), 2) ELSE 5.0 END as actual_roi,
+        CASE WHEN SUM(k.conversions) > 0 THEN ROUND((SUM(k.revenue)::numeric / SUM(k.conversions)::numeric), 2) ELSE 140.0 END as actual_aov
+      FROM kpi_metric_snapshots k
+      ${snapJoin}
+      WHERE ${snapConds.join(' AND ')}
+    `, snapParams);
 
     const actuals = actualSnapshotsRes.rows[0];
 
     // 3. TimescaleDB continuous time-series aggregation query (time_bucket)
-    let timeBucketSql = `
-      SELECT
-        time_bucket($1::interval, recorded_at) AS bucket,
-        is_actual,
-        ROUND(AVG(conversion_rate)::numeric, 2) AS avg_conversion_rate,
-        ROUND(AVG(ctr)::numeric, 2) AS avg_ctr,
-        ROUND(AVG(roi)::numeric, 2) AS avg_roi,
-        ROUND(AVG(cpa)::numeric, 2) AS avg_cpa,
-        ROUND(AVG(aov)::numeric, 2) AS avg_aov
-      FROM kpi_metric_snapshots
-      WHERE recorded_at >= $2 AND recorded_at <= $3
-    `;
     const bucketParams = [bucketInterval, start.toISOString(), end.toISOString()];
+    const bucketConds = ['k.recorded_at >= $2', 'k.recorded_at <= $3'];
+    if (user?.org_id) {
+      bucketParams.push(user.org_id);
+      bucketConds.push(`k.org_id = $${bucketParams.length}`);
+    }
     if (channelFilter) {
       bucketParams.push(channelFilter);
-      timeBucketSql += ' AND channel = $4';
+      bucketConds.push(`k.channel = $${bucketParams.length}`);
     }
-    timeBucketSql += `
-      GROUP BY bucket, is_actual
-      ORDER BY bucket ASC, is_actual ASC
+    if (orgCaps?.analytics_scope === 'assigned_clients') {
+      const assignedClients = Array.isArray(user?.assigned_client_ids) ? user.assigned_client_ids : [];
+      if (assignedClients.length === 0) {
+        bucketConds.push('1 = 0');
+      } else {
+        bucketParams.push(assignedClients);
+        bucketConds.push(`c.client_id = ANY($${bucketParams.length}::text[])`);
+      }
+    }
+    const timeBucketSql = `
+      SELECT
+        time_bucket($1::interval, k.recorded_at) AS bucket,
+        k.is_actual,
+        ROUND(AVG(k.conversion_rate)::numeric, 2) AS avg_conversion_rate,
+        ROUND(AVG(k.ctr)::numeric, 2) AS avg_ctr,
+        ROUND(AVG(k.roi)::numeric, 2) AS avg_roi,
+        ROUND(AVG(k.cpa)::numeric, 2) AS avg_cpa,
+        ROUND(AVG(k.aov)::numeric, 2) AS avg_aov
+      FROM kpi_metric_snapshots k
+      ${snapJoin}
+      WHERE ${bucketConds.join(' AND ')}
+      GROUP BY bucket, k.is_actual
+      ORDER BY bucket ASC, k.is_actual ASC
     `;
 
     let timeBucketRows = [];
@@ -1695,6 +2050,17 @@ export class WorkflowService {
               endsAt: ends_at,
               correlationId: corr
             });
+            break;
+          }
+          case 'UNSCHEDULE_CAMPAIGN':
+          case 'UNSCHEDULE_FLIGHT': {
+            const { campaign_id } = payload;
+            responseData = await this.unscheduleCampaign(campaign_id, user, { correlationId: corr });
+            break;
+          }
+          case 'COMPLETE_CAMPAIGN': {
+            const { campaign_id } = payload;
+            responseData = await this.completeCampaign(campaign_id, user, { correlationId: corr });
             break;
           }
           case 'POST_DISCUSSION': {
