@@ -131,6 +131,9 @@ export async function initDatabase(maxRetries = 6, retryDelay = 2500) {
         ALTER TABLE kpi_metric_snapshots ADD COLUMN IF NOT EXISTS org_id VARCHAR(64) NOT NULL DEFAULT 'org-demo-bitloggers';
 
         CREATE INDEX IF NOT EXISTS idx_outbox_locked_at ON outbox_events(status, locked_at) WHERE status = 'PROCESSING';
+        CREATE INDEX IF NOT EXISTS idx_campaigns_org_status ON campaigns(org_id, status);
+        CREATE INDEX IF NOT EXISTS idx_schedules_org_channel_dates ON schedules(org_id, channel, starts_at, ends_at);
+        CREATE INDEX IF NOT EXISTS idx_users_google_sub ON users(google_sub) WHERE google_sub IS NOT NULL;
       `);
 
       // Enforce database-level overlap protection per org & channel using btree_gist exclusion constraint
@@ -165,8 +168,10 @@ export async function initDatabase(maxRetries = 6, retryDelay = 2500) {
     );
 
     const usersCheck = await client.query('SELECT COUNT(*) as count FROM users');
-    if (parseInt(usersCheck.rows[0].count, 10) === 0 && process.env.NODE_ENV !== 'production') {
-      console.log('[DATABASE] Seeding default RBAC users and org hierarchy into PostgreSQL...');
+    if (process.env.NODE_ENV !== 'production') {
+      if (parseInt(usersCheck.rows[0].count, 10) === 0) {
+        console.log('[DATABASE] Seeding default RBAC users and org hierarchy into PostgreSQL...');
+      }
       const insertUser = `
         INSERT INTO users (user_id, name, email, role, auth_provider, email_verified, status)
         VALUES ($1, $2, $3, $4, 'demo', TRUE, 'active')
@@ -205,8 +210,8 @@ export async function initDatabase(maxRetries = 6, retryDelay = 2500) {
       for (const [mId, uId, tId, mRole, title, mgr, clientsJson] of demoMembers) {
         await client.query(
           `INSERT INTO org_memberships (membership_id, org_id, user_id, team_id, role, title, reports_to_user_id, assigned_client_ids, status)
-           SELECT $1, 'org-demo-bitloggers', $2, $3, $4, $5, $6, $7::jsonb, 'active'
-           WHERE EXISTS (SELECT 1 FROM users WHERE user_id = $2)
+           SELECT $1, 'org-demo-bitloggers', $2::varchar(64), $3, $4, $5, $6, $7::jsonb, 'active'
+           WHERE EXISTS (SELECT 1 FROM users WHERE user_id = $2::varchar(64))
            ON CONFLICT (org_id, user_id) DO NOTHING`,
           [mId, uId, tId, mRole, title, mgr, clientsJson]
         );

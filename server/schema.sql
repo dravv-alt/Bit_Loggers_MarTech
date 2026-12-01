@@ -376,6 +376,17 @@ CREATE TABLE IF NOT EXISTS kpi_metric_snapshots (
 
 SELECT create_hypertable('kpi_metric_snapshots', 'recorded_at', if_not_exists => TRUE);
 
+-- Ensure legacy installations upgrading to multi-tenant schema have migrated columns before indexing
+ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_provider VARCHAR(32) NOT NULL DEFAULT 'password';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS google_sub VARCHAR(128);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS status VARCHAR(32) NOT NULL DEFAULT 'active';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS org_id VARCHAR(64) NOT NULL DEFAULT 'org-demo-bitloggers';
+ALTER TABLE schedules ADD COLUMN IF NOT EXISTS org_id VARCHAR(64) NOT NULL DEFAULT 'org-demo-bitloggers';
+
 -- Indexes for lightning fast lookups
 CREATE INDEX IF NOT EXISTS idx_campaigns_org_status ON campaigns(org_id, status);
 CREATE INDEX IF NOT EXISTS idx_campaigns_owner ON campaigns(owner_id);

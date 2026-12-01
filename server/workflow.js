@@ -563,8 +563,20 @@ export class WorkflowService {
       throw err;
     }
 
-    // Enforce lifecycle & 7-role RBAC early (owner, assigned editors, or manager/admin+)
-    assertCampaignTransition(campaign.status, 'SUBMIT_FOR_REVIEW', user, campaign);
+    const submitRole = normalizeRole(user?.role);
+    const assignedEditors = Array.isArray(campaign.assigned_editor_ids) ? campaign.assigned_editor_ids : [];
+    const isEditorOrManager =
+      ['org_owner', 'org_admin', 'workspace_manager'].includes(submitRole) ||
+      (submitRole === 'contributor' && (campaign.owner_id === user?.id || assignedEditors.includes(user?.id)));
+    if (!isEditorOrManager) {
+      throw createWorkflowError({
+        status: 403,
+        code: 'FORBIDDEN',
+        message: 'Only the campaign owner, assigned editor, or manager can submit this proposal.',
+        event: 'SUBMIT_FOR_REVIEW',
+        fromState: normalizeCampaignStage(campaign.status),
+      });
+    }
 
     const requestPayload = { campaignId, userId: user.id, versionId: campaign.current_version_id };
     const requestHash = this.hashPayload(requestPayload);
