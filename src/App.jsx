@@ -1637,15 +1637,6 @@ function LandingShowcase({ onOpenWorkspace }) {
 
         {/* Subtle Vignette Gradient for Depth */}
         <div className="absolute inset-0 z-10 pointer-events-none bg-gradient-to-b from-black/20 via-transparent to-black/30" />
-
-        {/* Minimal Fine-Art Print Registration Stamps */}
-        <div className="absolute bottom-4 left-6 sm:left-10 z-20 pointer-events-none font-mono-spec text-[11px] text-white/40 tracking-wider flex items-center gap-2">
-          <span className="w-1.5 h-1.5 rounded-full bg-[#F0B323]" />
-          <span>SPECIMEN IV · CELESTIAL COASTAL WAVEFIELD (COPPERPLATE HALFTONE)</span>
-        </div>
-        <div className="absolute bottom-4 right-6 sm:right-10 z-20 pointer-events-none hidden sm:block font-mono-spec text-[11px] text-white/35 tracking-wider">
-          <span>60 FPS REACTIVE · LOUPE HOVER</span>
-        </div>
       </section>
 
       {/* ===================================================================
