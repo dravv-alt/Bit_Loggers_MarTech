@@ -11,8 +11,14 @@ class User {
   final String id;
   final String name;
   final String email;
-  final String role; // 'marketer', 'reviewer', 'admin'
+  final String role; // 'org_owner' | 'org_admin' | 'workspace_manager' | 'contributor' | 'reviewer' | 'client_guest' | 'stakeholder'
   final String? avatar;
+  final String? orgId;
+  final String? teamId;
+  final List<String> assignedClientIds;
+  final bool emailVerified;
+  final String? roleLabel;
+  final String status;
 
   User({
     required this.id,
@@ -20,25 +26,78 @@ class User {
     required this.email,
     required this.role,
     this.avatar,
+    this.orgId,
+    this.teamId,
+    this.assignedClientIds = const [],
+    this.emailVerified = true,
+    this.roleLabel,
+    this.status = 'active',
   });
 
   factory User.fromJson(Map<String, dynamic> json) {
+    final rawClients = json['assigned_client_ids'] ?? json['assignedClientIds'];
+    final clients = rawClients is List
+        ? rawClients.map((e) => e.toString()).toList()
+        : const <String>[];
     return User(
-      id: json['id'] ?? '',
-      name: json['name'] ?? '',
-      email: json['email'] ?? '',
-      role: json['role'] ?? 'marketer',
-      avatar: json['avatar'],
+      id: (json['id'] ?? json['user_id'] ?? '').toString(),
+      name: (json['name'] ?? '').toString(),
+      email: (json['email'] ?? '').toString(),
+      role: (json['role'] ?? 'contributor').toString(),
+      avatar: (json['avatar'] ?? json['avatar_url'])?.toString(),
+      orgId: (json['org_id'] ?? json['orgId'])?.toString(),
+      teamId: (json['team_id'] ?? json['teamId'])?.toString(),
+      assignedClientIds: clients,
+      emailVerified: json['email_verified'] == null && json['emailVerified'] == null
+          ? true
+          : (json['email_verified'] == true || json['emailVerified'] == true),
+      roleLabel: (json['role_label'] ?? json['roleLabel'])?.toString(),
+      status: (json['status'] ?? 'active').toString(),
+    );
+  }
+
+  User copyWith({
+    String? id,
+    String? name,
+    String? email,
+    String? role,
+    String? avatar,
+    String? orgId,
+    String? teamId,
+    List<String>? assignedClientIds,
+    bool? emailVerified,
+    String? roleLabel,
+    String? status,
+  }) {
+    return User(
+      id: id ?? this.id,
+      name: name ?? this.name,
+      email: email ?? this.email,
+      role: role ?? this.role,
+      avatar: avatar ?? this.avatar,
+      orgId: orgId ?? this.orgId,
+      teamId: teamId ?? this.teamId,
+      assignedClientIds: assignedClientIds ?? this.assignedClientIds,
+      emailVerified: emailVerified ?? this.emailVerified,
+      roleLabel: roleLabel ?? this.roleLabel,
+      status: status ?? this.status,
     );
   }
 
   Map<String, dynamic> toJson() => {
-    'id': id,
-    'name': name,
-    'email': email,
-    'role': role,
-    'avatar': avatar,
-  };
+        'id': id,
+        'user_id': id,
+        'name': name,
+        'email': email,
+        'role': role,
+        if (avatar != null) 'avatar': avatar,
+        if (orgId != null) 'org_id': orgId,
+        if (teamId != null) 'team_id': teamId,
+        'assigned_client_ids': assignedClientIds,
+        'email_verified': emailVerified,
+        if (roleLabel != null) 'role_label': roleLabel,
+        'status': status,
+      };
 }
 
 class KpiMetrics {
@@ -229,12 +288,19 @@ class Campaign {
   final String title;
   final String ownerId;
   final String ownerName;
-  final String status; // 'Draft', 'Submitted', 'ChangesRequested', 'Approved', 'Revised', 'Scheduled', 'Rejected'
+  final String status; // 'Draft', 'Submitted', 'ChangesRequested', 'Approved', 'Scheduled', 'Rejected', 'Completed'
   final String currentVersionId;
   final CampaignVersion? currentVersion;
   final List<CampaignVersion> versions;
   final List<ApprovalDecision> decisions;
   final EditLock? activeLock;
+  final String? orgId;
+  final String? teamId;
+  final String? clientId;
+  final bool clientGateEnabled;
+  final List<String> assignedEditorIds;
+  final List<String> assignedReviewerIds;
+  final double? budget;
   final String createdAt;
   final String updatedAt;
 
@@ -249,6 +315,13 @@ class Campaign {
     this.versions = const [],
     this.decisions = const [],
     this.activeLock,
+    this.orgId,
+    this.teamId,
+    this.clientId,
+    this.clientGateEnabled = false,
+    this.assignedEditorIds = const [],
+    this.assignedReviewerIds = const [],
+    this.budget,
     required this.createdAt,
     required this.updatedAt,
   });
@@ -291,17 +364,32 @@ class Campaign {
       lock = EditLock.fromJson(json['active_lock']);
     }
 
+    final editorsRaw = json['assigned_editor_ids'] ?? json['assignedEditorIds'];
+    final reviewersRaw = json['assigned_reviewer_ids'] ?? json['assignedReviewerIds'];
+
     return Campaign(
       campaignId: json['campaign_id'] ?? '',
       title: json['title'] ?? '',
       ownerId: json['owner_id'] ?? '',
-      ownerName: json['owner_name'] ?? 'Marketer',
+      ownerName: json['owner_name'] ?? 'Contributor',
       status: json['status'] ?? 'Draft',
       currentVersionId: json['current_version_id'] ?? '',
       currentVersion: currentVer,
       versions: versList,
       decisions: decsList,
       activeLock: lock,
+      orgId: (json['org_id'] ?? json['orgId'])?.toString(),
+      teamId: (json['team_id'] ?? json['teamId'])?.toString(),
+      clientId: (json['client_id'] ?? json['clientId'])?.toString(),
+      clientGateEnabled:
+          json['client_gate_enabled'] == true || json['clientGateEnabled'] == true,
+      assignedEditorIds: editorsRaw is List
+          ? editorsRaw.map((e) => e.toString()).toList()
+          : const [],
+      assignedReviewerIds: reviewersRaw is List
+          ? reviewersRaw.map((e) => e.toString()).toList()
+          : const [],
+      budget: json['budget'] != null ? _toDouble(json['budget']) : currentVer?.budget,
       createdAt: json['created_at'] ?? '',
       updatedAt: json['updated_at'] ?? '',
     );
@@ -718,5 +806,397 @@ class OutboxStats {
     );
   }
 }
+
+// --- Multi-Tenant Auth, Organization & 7-Role Hierarchy Models ---
+class WorkspaceOrganization {
+  final String orgId;
+  final String name;
+  final String slug;
+  final String industry;
+  final String defaultCurrency;
+  final double spendCeilingUsd;
+  final Map<String, dynamic> approvalPolicy;
+  final String status;
+
+  const WorkspaceOrganization({
+    required this.orgId,
+    required this.name,
+    required this.slug,
+    this.industry = 'General',
+    this.defaultCurrency = 'USD',
+    this.spendCeilingUsd = 50000.0,
+    this.approvalPolicy = const {},
+    this.status = 'active',
+  });
+
+  factory WorkspaceOrganization.fromJson(Map<String, dynamic> json) {
+    final rawPolicy = json['approval_policy'] ?? json['approvalPolicy'];
+    Map<String, dynamic> policy = {};
+    if (rawPolicy is Map) {
+      policy = Map<String, dynamic>.from(rawPolicy);
+    } else if (rawPolicy is String && rawPolicy.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(rawPolicy);
+        if (decoded is Map) policy = Map<String, dynamic>.from(decoded);
+      } catch (_) {}
+    }
+    return WorkspaceOrganization(
+      orgId: (json['org_id'] ?? json['orgId'] ?? '').toString(),
+      name: (json['name'] ?? json['org_name'] ?? 'Workspace').toString(),
+      slug: (json['slug'] ?? json['org_slug'] ?? 'workspace').toString(),
+      industry: (json['industry'] ?? 'General').toString(),
+      defaultCurrency:
+          (json['default_currency'] ?? json['defaultCurrency'] ?? 'USD').toString(),
+      spendCeilingUsd: _toDouble(
+        json['spend_ceiling_usd'] ?? json['spendCeilingUsd'],
+        50000.0,
+      ),
+      approvalPolicy: policy,
+      status: (json['status'] ?? 'active').toString(),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'org_id': orgId,
+        'name': name,
+        'slug': slug,
+        'industry': industry,
+        'default_currency': defaultCurrency,
+        'spend_ceiling_usd': spendCeilingUsd,
+        'approval_policy': approvalPolicy,
+        'status': status,
+      };
+}
+
+class OrgMembershipSummary {
+  final String membershipId;
+  final String orgId;
+  final String orgName;
+  final String orgSlug;
+  final String role;
+  final String? teamId;
+  final String? teamName;
+  final String? title;
+  final String defaultCurrency;
+  final double spendCeilingUsd;
+  final List<String> assignedClientIds;
+  final String status;
+
+  const OrgMembershipSummary({
+    required this.membershipId,
+    required this.orgId,
+    required this.orgName,
+    required this.orgSlug,
+    required this.role,
+    this.teamId,
+    this.teamName,
+    this.title,
+    this.defaultCurrency = 'USD',
+    this.spendCeilingUsd = 50000.0,
+    this.assignedClientIds = const [],
+    this.status = 'active',
+  });
+
+  factory OrgMembershipSummary.fromJson(Map<String, dynamic> json) {
+    final rawClients = json['assigned_client_ids'] ?? json['assignedClientIds'];
+    return OrgMembershipSummary(
+      membershipId: (json['membership_id'] ?? '').toString(),
+      orgId: (json['org_id'] ?? '').toString(),
+      orgName: (json['org_name'] ?? json['name'] ?? 'Workspace').toString(),
+      orgSlug: (json['org_slug'] ?? json['slug'] ?? 'workspace').toString(),
+      role: (json['role'] ?? 'contributor').toString(),
+      teamId: json['team_id']?.toString(),
+      teamName: json['team_name']?.toString(),
+      title: json['title']?.toString(),
+      defaultCurrency: (json['default_currency'] ?? 'USD').toString(),
+      spendCeilingUsd: _toDouble(json['spend_ceiling_usd'], 50000.0),
+      assignedClientIds: rawClients is List
+          ? rawClients.map((e) => e.toString()).toList()
+          : const [],
+      status: (json['status'] ?? 'active').toString(),
+    );
+  }
+}
+
+class OrgCapabilities {
+  final String role;
+  final String roleLabel;
+  final int rank;
+  final double spendCeilingUsd;
+  final bool canDeleteOrg;
+  final bool canManageBillingSso;
+  final String teamManagementScope; // 'full' | 'workspace_scoped' | 'none'
+  final String briefsMode; // 'full' | 'create_drafts' | 'request_only' | 'none'
+  final String editingScope; // 'full' | 'own_or_assigned' | 'none'
+  final String approvalScope; // 'override' | 'tier_1' | 'assigned_gates' | 'client_signoff' | 'none'
+  final String schedulingScope; // 'full' | 'full_post_approval' | 'request_publish' | 'none'
+  final String internalNotesScope; // 'full' | 'internal_only' | 'blocked'
+  final String clientCommentsScope; // 'full' | 'view_only'
+  final String analyticsScope; // 'full' | 'assigned_clients' | 'blocked' | 'none'
+  final bool canViewInternalNotes;
+  final bool canPostInternalNotes;
+  final bool canViewClientComments;
+  final bool canPostClientComments;
+  final bool canViewCrossClientAnalytics;
+
+  const OrgCapabilities({
+    required this.role,
+    required this.roleLabel,
+    required this.rank,
+    this.spendCeilingUsd = 50000.0,
+    required this.canDeleteOrg,
+    required this.canManageBillingSso,
+    required this.teamManagementScope,
+    required this.briefsMode,
+    required this.editingScope,
+    required this.approvalScope,
+    required this.schedulingScope,
+    required this.internalNotesScope,
+    required this.clientCommentsScope,
+    required this.analyticsScope,
+    required this.canViewInternalNotes,
+    required this.canPostInternalNotes,
+    required this.canViewClientComments,
+    required this.canPostClientComments,
+    required this.canViewCrossClientAnalytics,
+  });
+
+  factory OrgCapabilities.fromJson(Map<String, dynamic> json) {
+    return OrgCapabilities(
+      role: (json['role'] ?? 'contributor').toString(),
+      roleLabel: (json['role_label'] ?? json['roleLabel'] ?? 'Contributor').toString(),
+      rank: (json['rank'] as num?)?.toInt() ?? 400,
+      spendCeilingUsd: _toDouble(
+        json['spend_ceiling_usd'] ?? json['spendCeilingUsd'],
+        50000.0,
+      ),
+      canDeleteOrg: json['can_delete_org'] == true,
+      canManageBillingSso: json['can_manage_billing_sso'] == true,
+      teamManagementScope: (json['team_management_scope'] ?? 'none').toString(),
+      briefsMode: (json['briefs_mode'] ?? json['brief_creation_scope'] ?? 'none').toString(),
+      editingScope: (json['editing_scope'] ?? 'none').toString(),
+      approvalScope: (json['approval_scope'] ?? 'none').toString(),
+      schedulingScope: (json['scheduling_scope'] ?? json['publishing_scope'] ?? 'none').toString(),
+      internalNotesScope: (json['internal_notes_scope'] ?? 'full').toString(),
+      clientCommentsScope: (json['client_comments_scope'] ?? 'full').toString(),
+      analyticsScope: (json['analytics_scope'] ?? 'none').toString(),
+      canViewInternalNotes: json['can_view_internal_notes'] != false,
+      canPostInternalNotes: json['can_post_internal_notes'] == true,
+      canViewClientComments: json['can_view_client_comments'] != false,
+      canPostClientComments: json['can_post_client_comments'] == true,
+      canViewCrossClientAnalytics: json['can_view_cross_client_analytics'] == true,
+    );
+  }
+}
+
+class WorkspaceTeam {
+  final String teamId;
+  final String orgId;
+  final String name;
+  final String department;
+  final String? leadUserId;
+  final String? leadName;
+  final int memberCount;
+
+  const WorkspaceTeam({
+    required this.teamId,
+    required this.orgId,
+    required this.name,
+    this.department = 'Marketing',
+    this.leadUserId,
+    this.leadName,
+    this.memberCount = 0,
+  });
+
+  factory WorkspaceTeam.fromJson(Map<String, dynamic> json) {
+    return WorkspaceTeam(
+      teamId: (json['team_id'] ?? '').toString(),
+      orgId: (json['org_id'] ?? '').toString(),
+      name: (json['name'] ?? '').toString(),
+      department: (json['department'] ?? 'Marketing').toString(),
+      leadUserId: json['lead_user_id']?.toString(),
+      leadName: json['lead_name']?.toString(),
+      memberCount: (json['member_count'] as num?)?.toInt() ??
+          int.tryParse(json['member_count']?.toString() ?? '0') ??
+          0,
+    );
+  }
+}
+
+class OrgMemberRecord {
+  final String membershipId;
+  final String orgId;
+  final String userId;
+  final String? teamId;
+  final String role;
+  final String roleLabel;
+  final int rank;
+  final String? title;
+  final String? reportsToUserId;
+  final String? managerName;
+  final String? teamName;
+  final String? teamDepartment;
+  final List<String> assignedClientIds;
+  final String status;
+  final String name;
+  final String email;
+  final bool emailVerified;
+  final String? avatarUrl;
+
+  const OrgMemberRecord({
+    required this.membershipId,
+    required this.orgId,
+    required this.userId,
+    this.teamId,
+    required this.role,
+    required this.roleLabel,
+    required this.rank,
+    this.title,
+    this.reportsToUserId,
+    this.managerName,
+    this.teamName,
+    this.teamDepartment,
+    this.assignedClientIds = const [],
+    this.status = 'active',
+    required this.name,
+    required this.email,
+    this.emailVerified = true,
+    this.avatarUrl,
+  });
+
+  factory OrgMemberRecord.fromJson(Map<String, dynamic> json) {
+    final rawClients = json['assigned_client_ids'] ?? json['assignedClientIds'];
+    return OrgMemberRecord(
+      membershipId: (json['membership_id'] ?? '').toString(),
+      orgId: (json['org_id'] ?? '').toString(),
+      userId: (json['user_id'] ?? json['id'] ?? '').toString(),
+      teamId: json['team_id']?.toString(),
+      role: (json['role'] ?? 'contributor').toString(),
+      roleLabel: (json['role_label'] ?? json['role'] ?? 'Contributor').toString(),
+      rank: (json['rank'] as num?)?.toInt() ?? 400,
+      title: json['title']?.toString(),
+      reportsToUserId: json['reports_to_user_id']?.toString(),
+      managerName: json['manager_name']?.toString(),
+      teamName: json['team_name']?.toString(),
+      teamDepartment: json['team_department']?.toString(),
+      assignedClientIds: rawClients is List
+          ? rawClients.map((e) => e.toString()).toList()
+          : const [],
+      status: (json['status'] ?? 'active').toString(),
+      name: (json['name'] ?? '').toString(),
+      email: (json['email'] ?? '').toString(),
+      emailVerified: json['email_verified'] == true,
+      avatarUrl: json['avatar_url']?.toString(),
+    );
+  }
+}
+
+class TeamInvitationRecord {
+  final String inviteId;
+  final String orgId;
+  final String? teamId;
+  final String? teamName;
+  final String email;
+  final String targetRole;
+  final String targetRoleLabel;
+  final String status;
+  final String? invitedByName;
+  final String expiresAt;
+  final String? acceptedAt;
+  final String createdAt;
+  final String? inviteToken;
+
+  const TeamInvitationRecord({
+    required this.inviteId,
+    required this.orgId,
+    this.teamId,
+    this.teamName,
+    required this.email,
+    required this.targetRole,
+    required this.targetRoleLabel,
+    required this.status,
+    this.invitedByName,
+    required this.expiresAt,
+    this.acceptedAt,
+    required this.createdAt,
+    this.inviteToken,
+  });
+
+  factory TeamInvitationRecord.fromJson(Map<String, dynamic> json) {
+    return TeamInvitationRecord(
+      inviteId: (json['invite_id'] ?? '').toString(),
+      orgId: (json['org_id'] ?? '').toString(),
+      teamId: json['team_id']?.toString(),
+      teamName: json['team_name']?.toString(),
+      email: (json['email'] ?? '').toString(),
+      targetRole: (json['target_role'] ?? 'contributor').toString(),
+      targetRoleLabel:
+          (json['target_role_label'] ?? json['target_role'] ?? 'Contributor')
+              .toString(),
+      status: (json['status'] ?? 'PENDING').toString(),
+      invitedByName: json['invited_by_name']?.toString(),
+      expiresAt: (json['expires_at'] ?? '').toString(),
+      acceptedAt: json['accepted_at']?.toString(),
+      createdAt: (json['created_at'] ?? '').toString(),
+      inviteToken: json['invite_token']?.toString(),
+    );
+  }
+}
+
+class AuthSessionBundle {
+  final User user;
+  final WorkspaceOrganization? organization;
+  final List<OrgMembershipSummary> memberships;
+  final OrgCapabilities? capabilities;
+  final String? accessToken;
+  final String? refreshToken;
+  final int expiresInSeconds;
+  final String? sessionId;
+  final String? tokenFamilyId;
+
+  const AuthSessionBundle({
+    required this.user,
+    this.organization,
+    this.memberships = const [],
+    this.capabilities,
+    this.accessToken,
+    this.refreshToken,
+    this.expiresInSeconds = 900,
+    this.sessionId,
+    this.tokenFamilyId,
+  });
+
+  factory AuthSessionBundle.fromJson(Map<String, dynamic> json) {
+    final rawUser = json['user'] is Map
+        ? Map<String, dynamic>.from(json['user'] as Map)
+        : const <String, dynamic>{};
+    final rawOrg = json['organization'] is Map
+        ? Map<String, dynamic>.from(json['organization'] as Map)
+        : null;
+    final rawMemberships = json['memberships'] is List
+        ? (json['memberships'] as List)
+            .whereType<Map>()
+            .map((m) => OrgMembershipSummary.fromJson(Map<String, dynamic>.from(m)))
+            .toList()
+        : const <OrgMembershipSummary>[];
+    final rawCaps = json['capabilities'] is Map
+        ? Map<String, dynamic>.from(json['capabilities'] as Map)
+        : null;
+
+    return AuthSessionBundle(
+      user: User.fromJson(rawUser),
+      organization: rawOrg != null ? WorkspaceOrganization.fromJson(rawOrg) : null,
+      memberships: rawMemberships,
+      capabilities: rawCaps != null ? OrgCapabilities.fromJson(rawCaps) : null,
+      accessToken: (json['accessToken'] ?? json['access_token'])?.toString(),
+      refreshToken: (json['refreshToken'] ?? json['refresh_token'])?.toString(),
+      expiresInSeconds:
+          (json['expiresIn'] ?? json['expires_in'] as num?)?.toInt() ?? 900,
+      sessionId: (json['sessionId'] ?? json['session_id'])?.toString(),
+      tokenFamilyId: (json['tokenFamilyId'] ?? json['token_family_id'])?.toString(),
+    );
+  }
+}
+
 
 
