@@ -1,14 +1,20 @@
+import 'dart:async';
 import 'dart:convert';
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart' show VoidCallback, ValueNotifier, kDebugMode, kIsWeb;
 import 'dart:io' show Platform;
 import 'package:http/http.dart' as http;
 import 'package:uuid/uuid.dart';
 import '../models/models.dart';
 import '../state/campaign_state_machine.dart';
+import 'secure_token_store.dart';
 import 'sync_queue_service.dart';
 
 class ApiService {
   static String _resolveBaseUrl() {
+    const definedUrl = String.fromEnvironment('CAMPAIGNGRID_API_URL');
+    if (definedUrl.isNotEmpty) {
+      return definedUrl;
+    }
     if (!kIsWeb) {
       try {
         if (Platform.isAndroid) {
@@ -21,17 +27,67 @@ class ApiService {
 
   static String baseUrl = _resolveBaseUrl();
   final _uuid = const Uuid();
+  final http.Client _httpClient;
+  final TokenStore _tokenStore;
   final SyncQueueService syncQueue = SyncQueueService();
 
-  // Active user header for RBAC
+  ApiService({
+    http.Client? httpClient,
+    TokenStore? tokenStore,
+    String? overrideBaseUrl,
+  })  : _httpClient = httpClient ?? http.Client(),
+        _tokenStore = tokenStore ?? NativeSecureTokenStore() {
+    if (overrideBaseUrl != null && overrideBaseUrl.isNotEmpty) {
+      baseUrl = overrideBaseUrl;
+    }
+  }
+
+  // Active authenticated identity, organization & multi-tenant memberships
   User currentUser = User(
     id: 'usr-marketer-1',
-    name: 'Alice Cooper (Marketer)',
+    name: 'Alice Cooper (Contributor)',
     email: 'alice.marketer@bitloggers.com',
-    role: 'marketer',
+    role: 'contributor',
+    orgId: 'org-demo-bitloggers',
   );
+  WorkspaceOrganization? currentOrganization = const WorkspaceOrganization(
+    orgId: 'org-demo-bitloggers',
+    name: 'Bit Loggers Studio',
+    slug: 'bit-loggers',
+    industry: 'MarTech',
+    defaultCurrency: 'USD',
+    spendCeilingUsd: 50000.0,
+  );
+  List<OrgMembershipSummary> memberships = const [];
+  OrgCapabilities? serverCapabilities;
+  StoredAuthTokens? _activeTokens;
+  Future<AuthSessionBundle?>? _refreshInFlight;
+
+  final ValueNotifier<int> sessionExpiredTick = ValueNotifier<int>(0);
+  final List<VoidCallback> _authExpiredListeners = [];
 
   bool isConnected = false;
+
+  bool get hasAuthenticatedJwt => _activeTokens?.hasTokens == true;
+
+  OrgCapabilities get currentCapabilities =>
+      serverCapabilities ??
+      CampaignStateMachine.evaluateOrgCapabilities(
+        currentUser,
+        spendCeilingUsd: currentOrganization?.spendCeilingUsd ?? 50000.0,
+      );
+
+  VoidCallback subscribeAuthExpired(VoidCallback listener) {
+    _authExpiredListeners.add(listener);
+    return () => _authExpiredListeners.remove(listener);
+  }
+
+  void _emitSessionExpired() {
+    sessionExpiredTick.value++;
+    for (final cb in List<VoidCallback>.from(_authExpiredListeners)) {
+      cb();
+    }
+  }
 
   BackendConnectionState get connectionState {
     if (syncQueue.isOfflineSimulationEnabled) {
@@ -51,7 +107,151 @@ class ApiService {
   final Map<String, EditLock> _offlineLocks = {};
   final Map<String, String> _offlineSubmittedIdempotencyHashes = {};
 
-  bool _isBackendUnreachableStatus(int code) => code == 401 || code >= 500;
+  bool _isBackendUnreachableStatus(int code) => code == 0 || code >= 500;
+
+  Future<AuthSessionBundle> _persistSessionBundle(AuthSessionBundle bundle) async {
+    currentUser = bundle.user;
+    if (bundle.organization != null) {
+      currentOrganization = bundle.organization;
+    }
+    if (bundle.memberships.isNotEmpty) {
+      memberships = bundle.memberships;
+    }
+    if (bundle.capabilities != null) {
+      serverCapabilities = bundle.capabilities;
+    } else {
+      serverCapabilities = CampaignStateMachine.evaluateOrgCapabilities(
+        bundle.user,
+        spendCeilingUsd: currentOrganization?.spendCeilingUsd ?? 50000.0,
+      );
+    }
+
+    final access = bundle.accessToken;
+    final refresh = bundle.refreshToken;
+    if (access != null && access.isNotEmpty && refresh != null && refresh.isNotEmpty) {
+      final expiresIso = DateTime.now()
+          .toUtc()
+          .add(Duration(seconds: bundle.expiresInSeconds))
+          .toIso8601String();
+      final nextTokens = StoredAuthTokens(
+        accessToken: access,
+        refreshToken: refresh,
+        activeOrgId: currentOrganization?.orgId ?? bundle.user.orgId,
+        userId: bundle.user.id,
+        expiresAtIso: expiresIso,
+      );
+      _activeTokens = nextTokens;
+      await _tokenStore.write(nextTokens);
+    }
+    isConnected = true;
+    return bundle;
+  }
+
+  Future<void> _clearStoredSession({bool notifyExpired = false}) async {
+    _activeTokens = null;
+    serverCapabilities = null;
+    await _tokenStore.clear();
+    if (notifyExpired) {
+      _emitSessionExpired();
+    }
+  }
+
+  Future<AuthSessionBundle?> _refreshAccessTokenSingleFlight() {
+    if (_refreshInFlight != null) {
+      return _refreshInFlight!;
+    }
+    final completer = Completer<AuthSessionBundle?>();
+    _refreshInFlight = completer.future;
+
+    () async {
+      try {
+        _activeTokens ??= await _tokenStore.read();
+        final refreshTok = _activeTokens?.refreshToken;
+        if (refreshTok == null || refreshTok.isEmpty) {
+          completer.complete(null);
+          return;
+        }
+        final res = await _httpClient
+            .post(
+              Uri.parse('$baseUrl/api/auth/refresh'),
+              headers: {
+                'Content-Type': 'application/json',
+                'x-correlation-id': 'c-${_uuid.v4().substring(0, 8)}',
+              },
+              body: jsonEncode({'refresh_token': refreshTok}),
+            )
+            .timeout(const Duration(seconds: 4));
+        if (res.statusCode == 200) {
+          final bundle =
+              AuthSessionBundle.fromJson(jsonDecode(res.body) as Map<String, dynamic>);
+          await _persistSessionBundle(bundle);
+          completer.complete(bundle);
+        } else {
+          await _clearStoredSession(notifyExpired: true);
+          completer.complete(null);
+        }
+      } catch (_) {
+        completer.complete(null);
+      } finally {
+        _refreshInFlight = null;
+      }
+    }();
+
+    return completer.future;
+  }
+
+  Future<http.Response> _sendRequest(
+    String method,
+    Uri uri, {
+    Map<String, String>? extraHeaders,
+    Object? body,
+    Duration timeout = const Duration(seconds: 3),
+    bool skipAuthRefresh = false,
+  }) async {
+    _activeTokens ??= await _tokenStore.read();
+    if (!skipAuthRefresh &&
+        _activeTokens != null &&
+        _activeTokens!.hasTokens &&
+        _activeTokens!.isExpiredOrExpiringSoon) {
+      await _refreshAccessTokenSingleFlight();
+    }
+
+    Future<http.Response> dispatch() {
+      final hdrs = _headers(
+        idempotencyKey: extraHeaders?['idempotency-key'],
+        expectedVersion: extraHeaders?['x-expected-version'] != null
+            ? int.tryParse(extraHeaders!['x-expected-version']!)
+            : null,
+      );
+      if (extraHeaders != null) {
+        hdrs.addAll(extraHeaders);
+      }
+      final encoded = body == null ? null : (body is String ? body : jsonEncode(body));
+      switch (method.toUpperCase()) {
+        case 'POST':
+          return _httpClient.post(uri, headers: hdrs, body: encoded).timeout(timeout);
+        case 'PUT':
+          return _httpClient.put(uri, headers: hdrs, body: encoded).timeout(timeout);
+        case 'PATCH':
+          return _httpClient.patch(uri, headers: hdrs, body: encoded).timeout(timeout);
+        case 'DELETE':
+          return _httpClient.delete(uri, headers: hdrs, body: encoded).timeout(timeout);
+        default:
+          return _httpClient.get(uri, headers: hdrs).timeout(timeout);
+      }
+    }
+
+    var res = await dispatch();
+    if (res.statusCode == 401 && !skipAuthRefresh && _activeTokens?.refreshToken.isNotEmpty == true) {
+      final refreshed = await _refreshAccessTokenSingleFlight();
+      if (refreshed != null) {
+        res = await dispatch();
+      } else {
+        throw _parseWorkflowError(res, 'Session expired. Please sign in again.');
+      }
+    }
+    return res;
+  }
 
   WorkflowApiException _parseWorkflowError(http.Response res, String fallbackMessage) {
     try {
@@ -126,11 +326,20 @@ class ApiService {
   }
 
   Map<String, String> _headers({String? idempotencyKey, int? expectedVersion}) {
-    final headers = {
+    final headers = <String, String>{
       'Content-Type': 'application/json',
-      'x-user-id': currentUser.id,
       'x-correlation-id': 'c-${_uuid.v4().substring(0, 8)}',
     };
+    final token = _activeTokens?.accessToken;
+    if (token != null && token.isNotEmpty) {
+      headers['Authorization'] = 'Bearer $token';
+    } else if (kDebugMode) {
+      headers['x-user-id'] = currentUser.id;
+    }
+    final orgId = _activeTokens?.activeOrgId ?? currentOrganization?.orgId ?? currentUser.orgId;
+    if (orgId != null && orgId.isNotEmpty) {
+      headers['X-Org-Id'] = orgId;
+    }
     if (idempotencyKey != null) {
       headers['idempotency-key'] = idempotencyKey;
     }
@@ -140,10 +349,25 @@ class ApiService {
     return headers;
   }
 
-  // Check health and ping server
+  /// Applies an offline debug-only sandbox session without minting real JWTs.
+  Future<void> activateOfflineDemoSession(User user, {WorkspaceOrganization? org}) async {
+    await _clearStoredSession();
+    currentUser = user;
+    if (org != null) {
+      currentOrganization = org;
+    }
+    serverCapabilities = CampaignStateMachine.evaluateOrgCapabilities(
+      user,
+      spendCeilingUsd: currentOrganization?.spendCeilingUsd ?? 50000.0,
+    );
+  }
+
+  // Check health and ping server cleanly via public /healthz
   Future<bool> checkConnection() async {
     try {
-      final res = await http.get(Uri.parse('$baseUrl/api/users')).timeout(const Duration(seconds: 2));
+      final res = await _httpClient
+          .get(Uri.parse('$baseUrl/healthz'))
+          .timeout(const Duration(seconds: 2));
       isConnected = res.statusCode == 200;
       return isConnected;
     } catch (_) {
@@ -152,10 +376,501 @@ class ApiService {
     }
   }
 
+  // --- Authentication & Multi-Tenant Session Management ---
+  Future<AuthSessionBundle?> restoreAuthSession() async {
+    _activeTokens = await _tokenStore.read();
+    if (_activeTokens == null || !_activeTokens!.hasTokens) {
+      return null;
+    }
+    try {
+      final res = await _sendRequest(
+        'GET',
+        Uri.parse('$baseUrl/api/auth/me'),
+        timeout: const Duration(seconds: 4),
+      );
+      if (res.statusCode == 200) {
+        final bundle =
+            AuthSessionBundle.fromJson(jsonDecode(res.body) as Map<String, dynamic>);
+        return _persistSessionBundle(bundle);
+      }
+      if (res.statusCode == 401 || res.statusCode == 403) {
+        await _clearStoredSession();
+        return null;
+      }
+    } catch (e) {
+      if (e is WorkflowApiException && (e.statusCode == 401 || e.statusCode == 403)) {
+        await _clearStoredSession();
+        return null;
+      }
+    }
+    return null;
+  }
+
+  Future<AuthSessionBundle> _authPost(String path, Map<String, dynamic> payload) async {
+    try {
+      final res = await _httpClient
+          .post(
+            Uri.parse('$baseUrl$path'),
+            headers: {
+              'Content-Type': 'application/json',
+              'x-correlation-id': 'c-${_uuid.v4().substring(0, 8)}',
+            },
+            body: jsonEncode(payload),
+          )
+          .timeout(const Duration(seconds: 6));
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        final bundle =
+            AuthSessionBundle.fromJson(jsonDecode(res.body) as Map<String, dynamic>);
+        return _persistSessionBundle(bundle);
+      }
+      throw _parseWorkflowError(res, 'Authentication failed');
+    } catch (e) {
+      if (e is WorkflowApiException) rethrow;
+      throw WorkflowApiException(
+        statusCode: 0,
+        code: 'NETWORK_UNREACHABLE',
+        message: 'Unable to reach CampaignGrid API server at $baseUrl.',
+      );
+    }
+  }
+
+  Future<AuthSessionBundle> signup({
+    required String name,
+    required String email,
+    required String password,
+    String? orgName,
+    String? inviteToken,
+    String industry = 'General',
+    String currency = 'USD',
+  }) {
+    return _authPost('/api/auth/signup', {
+      'name': name.trim(),
+      'email': email.trim(),
+      'password': password,
+      if (orgName != null && orgName.trim().isNotEmpty) 'org_name': orgName.trim(),
+      if (inviteToken != null && inviteToken.trim().isNotEmpty)
+        'invite_token': inviteToken.trim(),
+      'industry': industry,
+      'currency': currency,
+    });
+  }
+
+  Future<AuthSessionBundle> login({
+    required String email,
+    required String password,
+    String? orgId,
+  }) {
+    return _authPost('/api/auth/login', {
+      'email': email.trim(),
+      'password': password,
+      if (orgId != null && orgId.isNotEmpty) 'org_id': orgId,
+    });
+  }
+
+  Future<AuthSessionBundle> googleSignIn({
+    required String idToken,
+    String? orgName,
+    String? inviteToken,
+  }) {
+    return _authPost('/api/auth/google', {
+      'id_token': idToken.trim(),
+      if (orgName != null && orgName.trim().isNotEmpty) 'org_name': orgName.trim(),
+      if (inviteToken != null && inviteToken.trim().isNotEmpty)
+        'invite_token': inviteToken.trim(),
+    });
+  }
+
+  Future<AuthSessionBundle> demoLogin(String userId, {String? orgId}) {
+    return _authPost('/api/auth/demo-login', {
+      'user_id': userId,
+      if (orgId != null && orgId.isNotEmpty) 'org_id': orgId,
+    });
+  }
+
+  Future<void> logout({bool allDevices = false}) async {
+    try {
+      if (allDevices) {
+        await _sendRequest('POST', Uri.parse('$baseUrl/api/auth/logout-all'), body: {});
+      } else {
+        final refresh = _activeTokens?.refreshToken;
+        if (refresh != null && refresh.isNotEmpty) {
+          await _httpClient
+              .post(
+                Uri.parse('$baseUrl/api/auth/logout'),
+                headers: {'Content-Type': 'application/json'},
+                body: jsonEncode({'refresh_token': refresh}),
+              )
+              .timeout(const Duration(seconds: 3));
+        }
+      }
+    } catch (_) {
+    } finally {
+      await _clearStoredSession();
+    }
+  }
+
+  Future<Map<String, dynamic>> verifyEmail(String token) async {
+    final res = await _httpClient
+        .post(
+          Uri.parse('$baseUrl/api/auth/verify-email'),
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode({'token': token.trim()}),
+        )
+        .timeout(const Duration(seconds: 5));
+    if (res.statusCode >= 200 && res.statusCode < 300) {
+      return jsonDecode(res.body) as Map<String, dynamic>;
+    }
+    throw _parseWorkflowError(res, 'Verification failed');
+  }
+
+  Future<Map<String, dynamic>> forgotPassword(String email) async {
+    final res = await _httpClient
+        .post(
+          Uri.parse('$baseUrl/api/auth/forgot-password'),
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode({'email': email.trim()}),
+        )
+        .timeout(const Duration(seconds: 5));
+    if (res.statusCode >= 200 && res.statusCode < 300) {
+      return jsonDecode(res.body) as Map<String, dynamic>;
+    }
+    throw _parseWorkflowError(res, 'Password reset request failed');
+  }
+
+  Future<Map<String, dynamic>> resetPassword(String token, String newPassword) async {
+    final res = await _httpClient
+        .post(
+          Uri.parse('$baseUrl/api/auth/reset-password'),
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode({'token': token.trim(), 'new_password': newPassword}),
+        )
+        .timeout(const Duration(seconds: 5));
+    if (res.statusCode >= 200 && res.statusCode < 300) {
+      return jsonDecode(res.body) as Map<String, dynamic>;
+    }
+    throw _parseWorkflowError(res, 'Password reset failed');
+  }
+
+  Future<AuthSessionBundle> switchOrganization(String orgId) async {
+    final res = await _sendRequest(
+      'POST',
+      Uri.parse('$baseUrl/api/auth/switch-org'),
+      body: {
+        'org_id': orgId,
+        if (_activeTokens?.refreshToken != null) 'refresh_token': _activeTokens!.refreshToken,
+      },
+      timeout: const Duration(seconds: 5),
+    );
+    if (res.statusCode == 200) {
+      final bundle =
+          AuthSessionBundle.fromJson(jsonDecode(res.body) as Map<String, dynamic>);
+      return _persistSessionBundle(bundle);
+    }
+    throw _parseWorkflowError(res, 'Unable to switch workspace');
+  }
+
+  Future<void> deleteAccount() async {
+    final res = await _sendRequest(
+      'DELETE',
+      Uri.parse('$baseUrl/api/auth/account'),
+      timeout: const Duration(seconds: 5),
+    );
+    if (res.statusCode >= 200 && res.statusCode < 300) {
+      await _clearStoredSession();
+      return;
+    }
+    throw _parseWorkflowError(res, 'Unable to delete account');
+  }
+
+  // --- Organization, Teams, Members & Invitations ---
+  Future<WorkspaceOrganization> getCurrentOrganization() async {
+    final res = await _sendRequest('GET', Uri.parse('$baseUrl/api/orgs/current'));
+    if (res.statusCode == 200) {
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      final org = WorkspaceOrganization.fromJson(
+        Map<String, dynamic>.from(data['organization'] as Map),
+      );
+      currentOrganization = org;
+      if (data['capabilities'] is Map) {
+        serverCapabilities = OrgCapabilities.fromJson(
+          Map<String, dynamic>.from(data['capabilities'] as Map),
+        );
+      }
+      return org;
+    }
+    throw _parseWorkflowError(res, 'Failed to fetch organization');
+  }
+
+  Future<WorkspaceOrganization> updateOrganizationGovernance(
+      Map<String, dynamic> patch) async {
+    final res = await _sendRequest(
+      'PATCH',
+      Uri.parse('$baseUrl/api/orgs/current'),
+      body: patch,
+    );
+    if (res.statusCode == 200) {
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      final org = WorkspaceOrganization.fromJson(
+        Map<String, dynamic>.from(data['organization'] as Map),
+      );
+      currentOrganization = org;
+      if (data['capabilities'] is Map) {
+        serverCapabilities = OrgCapabilities.fromJson(
+          Map<String, dynamic>.from(data['capabilities'] as Map),
+        );
+      }
+      return org;
+    }
+    throw _parseWorkflowError(res, 'Failed to update organization policy');
+  }
+
+  Future<void> deleteOrganization() async {
+    final res = await _sendRequest('DELETE', Uri.parse('$baseUrl/api/orgs/current'));
+    if (res.statusCode >= 200 && res.statusCode < 300) {
+      return;
+    }
+    throw _parseWorkflowError(res, 'Failed to delete organization');
+  }
+
+  Future<List<WorkspaceTeam>> getTeams() async {
+    try {
+      final res = await _sendRequest('GET', Uri.parse('$baseUrl/api/orgs/teams'));
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body);
+        final list = (data['teams'] as List? ?? []);
+        return list
+            .whereType<Map>()
+            .map((t) => WorkspaceTeam.fromJson(Map<String, dynamic>.from(t)))
+            .toList();
+      } else if (!_isBackendUnreachableStatus(res.statusCode)) {
+        throw _parseWorkflowError(res, 'Failed to fetch teams');
+      }
+    } catch (e) {
+      if (e is WorkflowApiException) rethrow;
+    }
+    return [
+      WorkspaceTeam(
+        teamId: 'team-growth',
+        orgId: currentOrganization?.orgId ?? 'org-demo-bitloggers',
+        name: 'Growth & Acquisition',
+        department: 'Performance',
+        memberCount: 4,
+      ),
+      WorkspaceTeam(
+        teamId: 'team-compliance',
+        orgId: currentOrganization?.orgId ?? 'org-demo-bitloggers',
+        name: 'Brand & Compliance',
+        department: 'Governance',
+        memberCount: 2,
+      ),
+    ];
+  }
+
+  Future<WorkspaceTeam> createTeam({
+    required String name,
+    String department = 'Marketing',
+    String? leadUserId,
+  }) async {
+    final res = await _sendRequest(
+      'POST',
+      Uri.parse('$baseUrl/api/orgs/teams'),
+      body: {
+        'name': name.trim(),
+        'department': department.trim(),
+        if (leadUserId != null && leadUserId.isNotEmpty) 'lead_user_id': leadUserId,
+      },
+    );
+    if (res.statusCode >= 200 && res.statusCode < 300) {
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      return WorkspaceTeam.fromJson(
+        Map<String, dynamic>.from((data['team'] ?? data) as Map),
+      );
+    }
+    throw _parseWorkflowError(res, 'Failed to create team');
+  }
+
+  Future<List<OrgMemberRecord>> getOrgMembers() async {
+    try {
+      final res = await _sendRequest('GET', Uri.parse('$baseUrl/api/orgs/members'));
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body);
+        final list = (data['members'] as List? ?? []);
+        return list
+            .whereType<Map>()
+            .map((m) => OrgMemberRecord.fromJson(Map<String, dynamic>.from(m)))
+            .toList();
+      } else if (!_isBackendUnreachableStatus(res.statusCode)) {
+        throw _parseWorkflowError(res, 'Failed to fetch members');
+      }
+    } catch (e) {
+      if (e is WorkflowApiException) rethrow;
+    }
+    final fallbackUsers = await getUsers();
+    return fallbackUsers
+        .map((u) => OrgMemberRecord(
+              membershipId: 'mem-${u.id}',
+              orgId: u.orgId ?? 'org-demo-bitloggers',
+              userId: u.id,
+              teamId: u.teamId,
+              role: normalizeRole(u.role),
+              roleLabel: roleDisplayLabel(u.role),
+              rank: (kOrgRoles[normalizeRole(u.role)]?.rank) ?? 400,
+              name: u.name,
+              email: u.email,
+              emailVerified: u.emailVerified,
+            ))
+        .toList();
+  }
+
+  Future<OrgMemberRecord> updateOrgMember(
+      String userId, Map<String, dynamic> patch) async {
+    final res = await _sendRequest(
+      'PATCH',
+      Uri.parse('$baseUrl/api/orgs/members/$userId'),
+      body: patch,
+    );
+    if (res.statusCode == 200) {
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      return OrgMemberRecord.fromJson(
+        Map<String, dynamic>.from((data['member'] ?? data) as Map),
+      );
+    }
+    throw _parseWorkflowError(res, 'Failed to update member');
+  }
+
+  Future<List<TeamInvitationRecord>> getInvitations() async {
+    final res = await _sendRequest('GET', Uri.parse('$baseUrl/api/orgs/invitations'));
+    if (res.statusCode == 200) {
+      final data = jsonDecode(res.body);
+      final list = (data['invitations'] as List? ?? []);
+      return list
+          .whereType<Map>()
+          .map((i) => TeamInvitationRecord.fromJson(Map<String, dynamic>.from(i)))
+          .toList();
+    }
+    throw _parseWorkflowError(res, 'Failed to load invitations');
+  }
+
+  Future<TeamInvitationRecord> createInvitation({
+    required String email,
+    String targetRole = 'contributor',
+    String? teamId,
+  }) async {
+    final res = await _sendRequest(
+      'POST',
+      Uri.parse('$baseUrl/api/orgs/invitations'),
+      body: {
+        'email': email.trim(),
+        'target_role': targetRole,
+        if (teamId != null && teamId.isNotEmpty) 'team_id': teamId,
+      },
+    );
+    if (res.statusCode >= 200 && res.statusCode < 300) {
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      return TeamInvitationRecord.fromJson(
+        Map<String, dynamic>.from((data['invitation'] ?? data) as Map),
+      );
+    }
+    throw _parseWorkflowError(res, 'Failed to send invitation');
+  }
+
+  Future<void> revokeInvitation(String inviteId) async {
+    final res = await _sendRequest(
+      'DELETE',
+      Uri.parse('$baseUrl/api/orgs/invitations/$inviteId'),
+    );
+    if (res.statusCode >= 200 && res.statusCode < 300) {
+      return;
+    }
+    throw _parseWorkflowError(res, 'Failed to revoke invitation');
+  }
+
+  Future<Map<String, dynamic>> acceptInvitation(String inviteToken) async {
+    final res = await _sendRequest(
+      'POST',
+      Uri.parse('$baseUrl/api/orgs/invitations/accept'),
+      body: {'invite_token': inviteToken.trim()},
+    );
+    if (res.statusCode == 200) {
+      return jsonDecode(res.body) as Map<String, dynamic>;
+    }
+    throw _parseWorkflowError(res, 'Failed to accept invitation');
+  }
+
+  Future<Map<String, dynamic>> completeCampaign(String id) async {
+    try {
+      final res = await _sendRequest(
+        'POST',
+        Uri.parse('$baseUrl/api/campaigns/$id/complete'),
+        body: {},
+      );
+      if (res.statusCode == 200) {
+        return jsonDecode(res.body) as Map<String, dynamic>;
+      } else if (!_isBackendUnreachableStatus(res.statusCode)) {
+        throw _parseWorkflowError(res, 'Failed to complete campaign');
+      }
+    } catch (e) {
+      if (e is WorkflowApiException) rethrow;
+    }
+
+    final idx = _mutableOfflineCampaigns.indexWhere((c) => c.campaignId == id);
+    if (idx < 0) {
+      throw const WorkflowApiException(
+        statusCode: 404,
+        code: 'CAMPAIGN_NOT_FOUND',
+        message: 'Campaign not found',
+      );
+    }
+    final camp = _mutableOfflineCampaigns[idx];
+    final caps = CampaignStateMachine.evaluate(
+      camp,
+      currentUser,
+      spendCeilingUsd: currentOrganization?.spendCeilingUsd ?? 50000.0,
+    );
+    if (!caps.canComplete) {
+      throw WorkflowApiException(
+        statusCode: 403,
+        code: 'FORBIDDEN',
+        message: caps.completeBlockedReason ?? 'Cannot complete this campaign.',
+      );
+    }
+    _mutableOfflineCampaigns[idx] = Campaign(
+      campaignId: camp.campaignId,
+      title: camp.title,
+      ownerId: camp.ownerId,
+      ownerName: camp.ownerName,
+      status: CampaignStage.completed.wireValue,
+      currentVersionId: camp.currentVersionId,
+      currentVersion: camp.currentVersion,
+      versions: camp.versions,
+      decisions: camp.decisions,
+      activeLock: camp.activeLock,
+      orgId: camp.orgId,
+      teamId: camp.teamId,
+      clientId: camp.clientId,
+      clientGateEnabled: camp.clientGateEnabled,
+      createdAt: camp.createdAt,
+      updatedAt: DateTime.now().toIso8601String(),
+    );
+    _prependOfflineAudit(
+      campaignId: camp.campaignId,
+      versionId: camp.currentVersionId,
+      eventType: 'CAMPAIGN_COMPLETED',
+      previousState: 'Scheduled',
+      newState: 'Completed',
+      summary: 'Completed & archived "${camp.title}"',
+    );
+    return {'success': true, 'status': 'Completed', 'campaign_id': id};
+  }
+
   // --- Users ---
   Future<List<User>> getUsers() async {
     try {
-      final res = await http.get(Uri.parse('$baseUrl/api/users'), headers: _headers()).timeout(const Duration(seconds: 2));
+      final res = await _sendRequest(
+        'GET',
+        Uri.parse('$baseUrl/api/users'),
+        timeout: const Duration(seconds: 2),
+      );
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body);
         final list = (data['users'] as List).map((u) => User.fromJson(u)).toList();
@@ -163,12 +878,59 @@ class ApiService {
       }
     } catch (_) {}
 
-    // Fallback users
+    // Fallback 7-role persona roster for offline sandbox debugging
     return [
-      User(id: 'usr-marketer-1', name: 'Alice Cooper (Marketer)', email: 'alice.marketer@bitloggers.com', role: 'marketer'),
-      User(id: 'usr-reviewer-1', name: 'Marcus Vance (Reviewer)', email: 'marcus.reviewer@bitloggers.com', role: 'reviewer'),
-      User(id: 'usr-reviewer-2', name: 'Elena Rostova (Compliance)', email: 'elena.compliance@bitloggers.com', role: 'reviewer'),
-      User(id: 'usr-admin-1', name: 'Sarah Jenkins (Admin)', email: 'sarah.admin@bitloggers.com', role: 'admin'),
+      User(
+        id: 'usr-owner-1',
+        name: 'Devon Brooks (Org Owner)',
+        email: 'devon.owner@bitloggers.com',
+        role: 'org_owner',
+        orgId: 'org-demo-bitloggers',
+      ),
+      User(
+        id: 'usr-admin-1',
+        name: 'Sarah Jenkins (Org Admin)',
+        email: 'sarah.admin@bitloggers.com',
+        role: 'org_admin',
+        orgId: 'org-demo-bitloggers',
+      ),
+      User(
+        id: 'usr-manager-1',
+        name: 'Nadia Patel (Workspace Manager)',
+        email: 'nadia.manager@bitloggers.com',
+        role: 'workspace_manager',
+        orgId: 'org-demo-bitloggers',
+      ),
+      User(
+        id: 'usr-marketer-1',
+        name: 'Alice Cooper (Contributor)',
+        email: 'alice.marketer@bitloggers.com',
+        role: 'contributor',
+        orgId: 'org-demo-bitloggers',
+      ),
+      User(
+        id: 'usr-reviewer-1',
+        name: 'Marcus Vance (Reviewer)',
+        email: 'marcus.reviewer@bitloggers.com',
+        role: 'reviewer',
+        orgId: 'org-demo-bitloggers',
+      ),
+      User(
+        id: 'usr-client-1',
+        name: 'Claire Bennett (External Client)',
+        email: 'claire.client@acme-brand.com',
+        role: 'client_guest',
+        orgId: 'org-demo-bitloggers',
+        assignedClientIds: const ['client-acme'],
+      ),
+      User(
+        id: 'usr-stakeholder-1',
+        name: 'Owen Cho (Stakeholder)',
+        email: 'owen.stakeholder@bitloggers.com',
+        role: 'stakeholder',
+        orgId: 'org-demo-bitloggers',
+        assignedClientIds: const ['client-acme'],
+      ),
     ];
   }
 
@@ -179,12 +941,20 @@ class ApiService {
         if (status != null && status != 'All') 'status': status,
         if (channel != null && channel != 'All') 'channel': channel,
       });
-      final res = await http.get(uri, headers: _headers()).timeout(const Duration(seconds: 2));
+      final res = await _sendRequest(
+        'GET',
+        uri,
+        timeout: const Duration(seconds: 2),
+      );
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body);
         return (data['campaigns'] as List).map((c) => Campaign.fromJson(c)).toList();
+      } else if (!_isBackendUnreachableStatus(res.statusCode)) {
+        throw _parseWorkflowError(res, 'Failed to fetch campaigns');
       }
-    } catch (_) {}
+    } catch (e) {
+      if (e is WorkflowApiException) rethrow;
+    }
 
     return _mutableOfflineCampaigns.where((c) {
       if (status != null && status != 'All' && c.status != status) return false;
@@ -219,11 +989,19 @@ class ApiService {
   // --- Campaign Details ---
   Future<Campaign> getCampaign(String id) async {
     try {
-      final res = await http.get(Uri.parse('$baseUrl/api/campaigns/$id'), headers: _headers()).timeout(const Duration(seconds: 2));
+      final res = await _sendRequest(
+        'GET',
+        Uri.parse('$baseUrl/api/campaigns/$id'),
+        timeout: const Duration(seconds: 2),
+      );
       if (res.statusCode == 200) {
         return Campaign.fromJson(jsonDecode(res.body));
+      } else if (!_isBackendUnreachableStatus(res.statusCode)) {
+        throw _parseWorkflowError(res, 'Failed to load campaign details');
       }
-    } catch (_) {}
+    } catch (e) {
+      if (e is WorkflowApiException) rethrow;
+    }
 
     final list = _mutableOfflineCampaigns;
     final found = list.firstWhere((c) => c.campaignId == id, orElse: () => list.first);
@@ -317,13 +1095,12 @@ class ApiService {
     }
 
     try {
-      final res = await http
-          .post(
-            Uri.parse('$baseUrl/api/campaigns'),
-            headers: _headers(),
-            body: jsonEncode(body),
-          )
-          .timeout(const Duration(seconds: 2));
+      final res = await _sendRequest(
+        'POST',
+        Uri.parse('$baseUrl/api/campaigns'),
+        body: body,
+        timeout: const Duration(seconds: 3),
+      );
       if (res.statusCode == 201 || res.statusCode == 200) {
         return Campaign.fromJson(jsonDecode(res.body));
       } else if (!_isBackendUnreachableStatus(res.statusCode)) {
@@ -447,13 +1224,15 @@ class ApiService {
     }
 
     try {
-      final res = await http
-          .put(
-            Uri.parse('$baseUrl/api/campaigns/$id'),
-            headers: _headers(expectedVersion: expectedVersion),
-            body: jsonEncode(body),
-          )
-          .timeout(const Duration(seconds: 2));
+      final res = await _sendRequest(
+        'PUT',
+        Uri.parse('$baseUrl/api/campaigns/$id'),
+        extraHeaders: {
+          if (expectedVersion != null) 'x-expected-version': expectedVersion.toString(),
+        },
+        body: body,
+        timeout: const Duration(seconds: 3),
+      );
       if (res.statusCode == 200) {
         return Campaign.fromJson(jsonDecode(res.body));
       } else if (!_isBackendUnreachableStatus(res.statusCode)) {
@@ -548,12 +1327,12 @@ class ApiService {
     }
 
     try {
-      final res = await http
-          .post(
-            Uri.parse('$baseUrl/api/campaigns/$id/submit'),
-            headers: _headers(idempotencyKey: key),
-          )
-          .timeout(const Duration(seconds: 2));
+      final res = await _sendRequest(
+        'POST',
+        Uri.parse('$baseUrl/api/campaigns/$id/submit'),
+        extraHeaders: {'idempotency-key': key},
+        timeout: const Duration(seconds: 3),
+      );
       if (res.statusCode == 200) {
         return jsonDecode(res.body);
       } else if (!_isBackendUnreachableStatus(res.statusCode)) {
@@ -694,18 +1473,17 @@ class ApiService {
     }
 
     try {
-      final res = await http
-          .post(
-            Uri.parse('$baseUrl$endpoint'),
-            headers: _headers(),
-            body: jsonEncode({
-              'version_id': versionId,
-              'decision': type,
-              'reason': reason,
-              if (policyReference != null) 'policy_reference': policyReference,
-            }),
-          )
-          .timeout(const Duration(seconds: 2));
+      final res = await _sendRequest(
+        'POST',
+        Uri.parse('$baseUrl$endpoint'),
+        body: {
+          'version_id': versionId,
+          'decision': type,
+          'reason': reason,
+          if (policyReference != null) 'policy_reference': policyReference,
+        },
+        timeout: const Duration(seconds: 3),
+      );
 
       if (res.statusCode == 200) {
         return jsonDecode(res.body);
@@ -839,18 +1617,17 @@ class ApiService {
     }
 
     try {
-      final res = await http
-          .post(
-            Uri.parse('$baseUrl/api/campaigns/$id/schedule'),
-            headers: _headers(),
-            body: jsonEncode({
-              'version_id': versionId,
-              'starts_at': startsAt,
-              'ends_at': endsAt,
-              'channel': channel,
-            }),
-          )
-          .timeout(const Duration(seconds: 2));
+      final res = await _sendRequest(
+        'POST',
+        Uri.parse('$baseUrl/api/campaigns/$id/schedule'),
+        body: {
+          'version_id': versionId,
+          'starts_at': startsAt,
+          'ends_at': endsAt,
+          'channel': channel,
+        },
+        timeout: const Duration(seconds: 3),
+      );
 
       if (res.statusCode == 201 || res.statusCode == 200) {
         return jsonDecode(res.body);
@@ -868,7 +1645,11 @@ class ApiService {
   Future<Map<String, dynamic>> acquireLock(String id) async {
     if (!syncQueue.isOfflineSimulationEnabled) {
       try {
-        final res = await http.post(Uri.parse('$baseUrl/api/campaigns/$id/lock'), headers: _headers()).timeout(const Duration(seconds: 2));
+        final res = await _sendRequest(
+          'POST',
+          Uri.parse('$baseUrl/api/campaigns/$id/lock'),
+          timeout: const Duration(seconds: 2),
+        );
         if (res.statusCode == 200) {
           return jsonDecode(res.body);
         } else if (res.statusCode == 409) {
@@ -923,21 +1704,29 @@ class ApiService {
     }
     if (syncQueue.isOfflineSimulationEnabled) return;
     try {
-      await http.delete(Uri.parse('$baseUrl/api/campaigns/$id/lock'), headers: _headers()).timeout(const Duration(seconds: 2));
+      await _sendRequest(
+        'DELETE',
+        Uri.parse('$baseUrl/api/campaigns/$id/lock'),
+        timeout: const Duration(seconds: 2),
+      );
     } catch (_) {}
   }
 
   // --- Discussions ---
   Future<List<Collaborator>> getCollaborators(String id) async {
     try {
-      final res = await http.get(Uri.parse('$baseUrl/api/campaigns/$id/collaborators'), headers: _headers()).timeout(const Duration(seconds: 2));
+      final res = await _sendRequest(
+        'GET',
+        Uri.parse('$baseUrl/api/campaigns/$id/collaborators'),
+        timeout: const Duration(seconds: 2),
+      );
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body);
         return (data['collaborators'] as List).map((c) => Collaborator.fromJson(c)).toList();
       }
     } catch (_) {}
     return [
-      Collaborator(userId: 'usr-marketer-1', name: 'Alice Cooper', role: 'marketer', email: 'alice.marketer@bitloggers.com'),
+      Collaborator(userId: 'usr-marketer-1', name: 'Alice Cooper', role: 'contributor', email: 'alice.marketer@bitloggers.com'),
       Collaborator(userId: 'usr-reviewer-1', name: 'Marcus Vance', role: 'reviewer', email: 'marcus.reviewer@bitloggers.com'),
       Collaborator(userId: 'usr-reviewer-2', name: 'Elena Rostova', role: 'reviewer', email: 'elena.compliance@bitloggers.com'),
     ];
@@ -950,12 +1739,16 @@ class ApiService {
           if (versionId != null) 'version_id': versionId,
         },
       );
-      final res = await http.get(uri, headers: _headers()).timeout(const Duration(seconds: 2));
+      final res = await _sendRequest('GET', uri, timeout: const Duration(seconds: 2));
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body);
         return (data['messages'] as List).map((m) => DiscussionMessage.fromJson(m)).toList();
+      } else if (!_isBackendUnreachableStatus(res.statusCode)) {
+        throw _parseWorkflowError(res, 'Failed to fetch discussions');
       }
-    } catch (_) {}
+    } catch (e) {
+      if (e is WorkflowApiException) rethrow;
+    }
     final list = _offlineDiscussions.putIfAbsent(
       id,
       () => [
@@ -979,9 +1772,9 @@ class ApiService {
         ),
       ],
     );
-    final isMarketer = currentUser.role.trim().toLowerCase() == 'marketer';
+    final canViewInternal = currentCapabilities.canViewInternalNotes;
     return list.where((m) {
-      if (isMarketer && m.isInternalOnly) return false;
+      if (!canViewInternal && m.isInternalOnly) return false;
       if (versionId != null && versionId.isNotEmpty && m.versionId != null && m.versionId != versionId) {
         return false;
       }
@@ -996,8 +1789,23 @@ class ApiService {
     String? versionId,
     bool isInternalOnly = false,
   }) async {
+    final orgCaps = currentCapabilities;
+    if (isInternalOnly && !orgCaps.canPostInternalNotes) {
+      throw WorkflowApiException(
+        statusCode: 403,
+        code: 'FORBIDDEN',
+        message: 'Role "${orgCaps.roleLabel}" cannot post internal agency notes.',
+      );
+    }
+    if (!isInternalOnly && !orgCaps.canPostClientComments) {
+      throw WorkflowApiException(
+        statusCode: 403,
+        code: 'FORBIDDEN',
+        message: 'Role "${orgCaps.roleLabel}" has read-only access to comments.',
+      );
+    }
     final sanitizedInternalOnly =
-        currentUser.role.trim().toLowerCase() == 'marketer' ? false : isInternalOnly;
+        orgCaps.role == 'client_guest' ? false : isInternalOnly;
 
     DiscussionMessage appendOfflineDiscussion() {
       if (content.trim().isEmpty) {
@@ -1039,18 +1847,17 @@ class ApiService {
     }
 
     try {
-      final res = await http
-          .post(
-            Uri.parse('$baseUrl/api/campaigns/$id/discussions'),
-            headers: _headers(),
-            body: jsonEncode({
-              'content': content,
-              if (parentMessageId != null) 'parentMessageId': parentMessageId,
-              if (versionId != null) 'versionId': versionId,
-              'isInternalOnly': sanitizedInternalOnly,
-            }),
-          )
-          .timeout(const Duration(seconds: 2));
+      final res = await _sendRequest(
+        'POST',
+        Uri.parse('$baseUrl/api/campaigns/$id/discussions'),
+        body: {
+          'content': content,
+          if (parentMessageId != null) 'parentMessageId': parentMessageId,
+          if (versionId != null) 'versionId': versionId,
+          'isInternalOnly': sanitizedInternalOnly,
+        },
+        timeout: const Duration(seconds: 2),
+      );
       if (res.statusCode == 201 || res.statusCode == 200) {
         return DiscussionMessage.fromJson(jsonDecode(res.body));
       } else if (!_isBackendUnreachableStatus(res.statusCode)) {
@@ -1085,7 +1892,11 @@ class ApiService {
   // --- Notifications ---
   Future<Map<String, dynamic>> getNotifications() async {
     try {
-      final res = await http.get(Uri.parse('$baseUrl/api/notifications'), headers: _headers()).timeout(const Duration(seconds: 2));
+      final res = await _sendRequest(
+        'GET',
+        Uri.parse('$baseUrl/api/notifications'),
+        timeout: const Duration(seconds: 2),
+      );
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body);
         final list = (data['notifications'] as List).map((n) => AppNotification.fromJson(n)).toList();
@@ -1151,7 +1962,11 @@ class ApiService {
         )
         .toList();
     try {
-      await http.post(Uri.parse('$baseUrl/api/notifications/read-all'), headers: _headers()).timeout(const Duration(seconds: 2));
+      await _sendRequest(
+        'POST',
+        Uri.parse('$baseUrl/api/notifications/read-all'),
+        timeout: const Duration(seconds: 2),
+      );
     } catch (_) {}
   }
 
@@ -1173,12 +1988,11 @@ class ApiService {
         )
         .toList();
     try {
-      await http
-          .post(
-            Uri.parse('$baseUrl/api/notifications/$notificationId/read'),
-            headers: _headers(),
-          )
-          .timeout(const Duration(seconds: 2));
+      await _sendRequest(
+        'POST',
+        Uri.parse('$baseUrl/api/notifications/$notificationId/read'),
+        timeout: const Duration(seconds: 2),
+      );
     } catch (_) {}
   }
 
@@ -1196,7 +2010,7 @@ class ApiService {
         if (endDate != null) 'end_date': endDate,
         if (interval != null) 'interval': interval,
       });
-      final res = await http.get(uri, headers: _headers()).timeout(const Duration(seconds: 2));
+      final res = await _sendRequest('GET', uri, timeout: const Duration(seconds: 2));
       if (res.statusCode == 200) {
         return jsonDecode(res.body);
       }
@@ -1258,7 +2072,11 @@ class ApiService {
   // --- Calendar ---
   Future<List<ScheduleEvent>> getCalendar() async {
     try {
-      final res = await http.get(Uri.parse('$baseUrl/api/calendar'), headers: _headers()).timeout(const Duration(seconds: 2));
+      final res = await _sendRequest(
+        'GET',
+        Uri.parse('$baseUrl/api/calendar'),
+        timeout: const Duration(seconds: 2),
+      );
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body);
         return (data['events'] as List).map((e) => ScheduleEvent.fromJson(e)).toList();
@@ -1314,7 +2132,11 @@ class ApiService {
 
   Future<void> seedCalendar() async {
     try {
-      await http.post(Uri.parse('$baseUrl/api/seed/calendar'), headers: _headers()).timeout(const Duration(seconds: 2));
+      await _sendRequest(
+        'POST',
+        Uri.parse('$baseUrl/api/seed/calendar'),
+        timeout: const Duration(seconds: 2),
+      );
     } catch (_) {}
   }
 
@@ -1326,7 +2148,7 @@ class ApiService {
         if (eventType != null && eventType.isNotEmpty && eventType != 'ALL') 'event_type': eventType,
         if (search != null && search.isNotEmpty) 'search': search,
       });
-      final res = await http.get(uri, headers: _headers()).timeout(const Duration(seconds: 2));
+      final res = await _sendRequest('GET', uri, timeout: const Duration(seconds: 2));
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body);
         return (data['audit'] as List).map((a) => AuditEventItem.fromJson(a)).toList();
@@ -1429,7 +2251,7 @@ class ApiService {
       final uri = Uri.parse('$baseUrl/api/diagnostics').replace(queryParameters: {
         if (eventType != null && eventType.isNotEmpty) 'event_type': eventType,
       });
-      final res = await http.get(uri, headers: _headers()).timeout(const Duration(seconds: 2));
+      final res = await _sendRequest('GET', uri, timeout: const Duration(seconds: 2));
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body);
         return (data['logs'] as List).map((l) => DiagnosticLogItem.fromJson(l)).toList();
@@ -1478,17 +2300,16 @@ class ApiService {
     final chosenChannel = channel ?? 'Social';
     final chosenBudget = budget ?? 25000.0;
     try {
-      final res = await http
-          .post(
-            Uri.parse('$baseUrl/api/ai/draft'),
-            headers: _headers(),
-            body: jsonEncode({
-              'prompt': prompt,
-              'channel': chosenChannel,
-              'budget': chosenBudget,
-            }),
-          )
-          .timeout(const Duration(seconds: 3));
+      final res = await _sendRequest(
+        'POST',
+        Uri.parse('$baseUrl/api/ai/draft'),
+        body: {
+          'prompt': prompt,
+          'channel': chosenChannel,
+          'budget': chosenBudget,
+        },
+        timeout: const Duration(seconds: 3),
+      );
       if (res.statusCode == 200) {
         return jsonDecode(res.body);
       } else if (!_isBackendUnreachableStatus(res.statusCode)) {
@@ -1496,6 +2317,7 @@ class ApiService {
         throw Exception(err['error']?['message'] ?? 'AI generation failed');
       }
     } catch (e) {
+      if (e is WorkflowApiException) rethrow;
       if (e is Exception && e.toString().contains('AI generation failed')) {
         rethrow;
       }
@@ -1523,7 +2345,11 @@ class ApiService {
   // --- Run All Architecture Tests (LLD Section 14) ---
   Future<Map<String, dynamic>> runTests() async {
     try {
-      final res = await http.post(Uri.parse('$baseUrl/api/test/run-all'), headers: _headers()).timeout(const Duration(seconds: 4));
+      final res = await _sendRequest(
+        'POST',
+        Uri.parse('$baseUrl/api/test/run-all'),
+        timeout: const Duration(seconds: 4),
+      );
       if (res.statusCode == 200) {
         return jsonDecode(res.body);
       }
@@ -1534,12 +2360,13 @@ class ApiService {
   // --- Offline Sync Queue (FR-13, ADR-005) ---
   Future<Map<String, dynamic>> syncBatch(List<OfflineSyncAction> actions) async {
     try {
-      final res = await http.post(
+      final res = await _sendRequest(
+        'POST',
         Uri.parse('$baseUrl/api/sync/queue'),
-        headers: _headers(),
-        body: jsonEncode({
+        body: {
           'actions': actions.map((a) => a.toServerAction()).toList(),
-        }),
+        },
+        timeout: const Duration(seconds: 4),
       );
       if (res.statusCode == 200) {
         return jsonDecode(res.body);
@@ -1607,7 +2434,7 @@ class ApiService {
 
   Future<Map<String, dynamic>> getOutbox() async {
     try {
-      final res = await http.get(Uri.parse('$baseUrl/api/outbox'), headers: _headers());
+      final res = await _sendRequest('GET', Uri.parse('$baseUrl/api/outbox'));
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body);
         final eventsList = (data['events'] as List? ?? [])
@@ -1643,7 +2470,7 @@ class ApiService {
 
   Future<List<dynamic>> processOutbox() async {
     try {
-      final res = await http.post(Uri.parse('$baseUrl/api/outbox/process'), headers: _headers());
+      final res = await _sendRequest('POST', Uri.parse('$baseUrl/api/outbox/process'));
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body);
         return data['processed'] ?? [];
@@ -1688,10 +2515,10 @@ class ApiService {
 
   Future<bool> toggleEmailFailure({bool? failing}) async {
     try {
-      final res = await http.post(
+      final res = await _sendRequest(
+        'POST',
         Uri.parse('$baseUrl/api/outbox/toggle-email-failure'),
-        headers: _headers(),
-        body: jsonEncode({if (failing != null) 'failing': failing}),
+        body: {if (failing != null) 'failing': failing},
       );
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body);
@@ -1706,9 +2533,9 @@ class ApiService {
 
   Future<bool> createTestOutboxEvent() async {
     try {
-      final res = await http.post(
+      final res = await _sendRequest(
+        'POST',
         Uri.parse('$baseUrl/api/outbox/test-event'),
-        headers: _headers(),
       );
       if (res.statusCode == 200) return true;
     } catch (_) {}
@@ -1734,7 +2561,7 @@ class ApiService {
 
   Future<bool> resetOutbox() async {
     try {
-      final res = await http.post(Uri.parse('$baseUrl/api/outbox/reset'), headers: _headers());
+      final res = await _sendRequest('POST', Uri.parse('$baseUrl/api/outbox/reset'));
       if (res.statusCode == 200) return true;
     } catch (_) {}
 
