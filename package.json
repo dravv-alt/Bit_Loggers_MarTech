@@ -3,6 +3,9 @@
   "version": "1.0.0",
   "description": "Bit Loggers - Campaign Management & Intelligence Platform",
   "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
   "scripts": {
     "start": "node server/start.js",
     "server": "node server/start.js",
@@ -10,7 +13,10 @@
     "dev:client": "vite",
     "build:client": "vite build",
     "build": "vite build",
+    "typecheck": "tsc --noEmit",
     "dev": "node server/start.js",
+    "test:unit": "node tests/test-auth-engine.js && node tests/test-security-concurrency.js && node tests/test-client-auth-transport.js && node tests/test-state-machines.js && node tests/test-prod-config.js",
+    "test:integration": "node tests/run-all-tests.js && node tests/test-org-hierarchy.js",
     "test": "node tests/run-all-tests.js"
   },
   "dependencies": {
