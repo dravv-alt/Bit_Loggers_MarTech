@@ -138,15 +138,17 @@ class _V3ButtonState extends State<V3Button> {
                   Icon(widget.icon, size: widget.small ? 14 : 15, color: fgColor),
                   const SizedBox(width: 6),
                 ],
-                Text(
-                  widget.label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: fontSize,
-                    fontWeight: FontWeight.w500,
-                    color: fgColor,
-                    letterSpacing: -0.15,
+                Flexible(
+                  child: Text(
+                    widget.label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: fontSize,
+                      fontWeight: FontWeight.w500,
+                      color: fgColor,
+                      letterSpacing: -0.15,
+                    ),
                   ),
                 ),
               ],
