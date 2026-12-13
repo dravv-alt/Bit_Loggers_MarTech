@@ -1,0 +1,50 @@
+services:
+  timescaledb:
+    image: timescale/timescaledb:2.28.3-pg17-oss
+    container_name: campaigngrid-timescaledb
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${PGUSER:-bitloggers}
+      POSTGRES_PASSWORD: ${PGPASSWORD:-bitloggers_password}
+      POSTGRES_DB: ${PGDATABASE:-bit_loggers}
+    ports:
+      - "5438:5432"
+    volumes:
+      - timescaledb_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PGUSER:-bitloggers} -d ${PGDATABASE:-bit_loggers}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: campaigngrid-api
+    restart: unless-stopped
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      PORT: 3000
+      TRUST_PROXY: ${TRUST_PROXY:-true}
+      DATABASE_URL: postgres://${PGUSER:-bitloggers}:${PGPASSWORD:-bitloggers_password}@timescaledb:5432/${PGDATABASE:-bit_loggers}
+      PG_SSL: ${PG_SSL:-false}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET (>=32 chars) in .env or environment before booting}
+      ALLOW_DEMO_AUTH: ${ALLOW_DEMO_AUTH:-false}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      APP_BASE_URL: ${APP_BASE_URL:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OUTBOX_WEBHOOK_URL: ${OUTBOX_WEBHOOK_URL:-}
+      OUTBOX_WEBHOOK_SECRET: ${OUTBOX_WEBHOOK_SECRET:-}
+      ANDROID_APP_ID: ${ANDROID_APP_ID:-com.bitloggers.campaigngrid}
+      ANDROID_SHA256_CERT_FINGERPRINTS: ${ANDROID_SHA256_CERT_FINGERPRINTS:-}
+      IOS_APP_ID: ${IOS_APP_ID:-}
+    ports:
+      - "${PORT:-3000}:3000"
+
+volumes:
+  timescaledb_data:
