@@ -7,18 +7,31 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.provider.MediaStore
 import android.provider.Settings
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
 import android.speech.RecognizerIntent
+import android.util.Base64
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.io.FileOutputStream
+import java.security.KeyStore
 import java.util.Locale
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 class MainActivity : FlutterActivity() {
     private val channelName = "com.bitloggers.martech/hardware_bridge"
+    private val vaultChannelName = "com.bitloggers.martech/secure_vault"
+    private val vaultAlias = "cg_secure_vault_aes_v1"
+    private val vaultPrefs = "cg_secure_vault_store_v1"
+
     private val reqPermCode = 4101
     private val reqCamCode = 4102
     private val reqGalleryCode = 4103
@@ -26,12 +39,36 @@ class MainActivity : FlutterActivity() {
 
     private var activeResult: MethodChannel.Result? = null
     private var activePermissionKey: String? = null
+    private var hardwareChannel: MethodChannel? = null
+    private var pendingDeepLink: String? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (intent?.action == Intent.ACTION_VIEW) {
+            pendingDeepLink = intent?.dataString
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val uri = intent.dataString
+        if (!uri.isNullOrEmpty()) {
+            pendingDeepLink = uri
+            hardwareChannel?.invokeMethod("onDeepLink", uri)
+        }
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
-            .setMethodCallHandler { call, result ->
+        hardwareChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
+        hardwareChannel?.setMethodCallHandler { call, result ->
                 when (call.method) {
+                    "getInitialDeepLink" -> {
+                        val link = pendingDeepLink
+                        pendingDeepLink = null
+                        result.success(link)
+                    }
                     "checkPermission" -> {
                         val key = call.argument<String>("type") ?: ""
                         result.success(evaluatePermission(key))
@@ -74,6 +111,75 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, vaultChannelName)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "readSecret" -> {
+                        val key = call.argument<String>("key") ?: ""
+                        result.success(readEncryptedVault(key))
+                    }
+                    "writeSecret" -> {
+                        val key = call.argument<String>("key") ?: ""
+                        val value = call.argument<String>("value") ?: ""
+                        writeEncryptedVault(key, value)
+                        result.success(null)
+                    }
+                    "deleteSecret" -> {
+                        val key = call.argument<String>("key") ?: ""
+                        getSharedPreferences(vaultPrefs, MODE_PRIVATE).edit().remove(key).apply()
+                        result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    private fun getOrCreateAesKey(): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        val existing = ks.getEntry(vaultAlias, null) as? KeyStore.SecretKeyEntry
+        if (existing != null) return existing.secretKey
+
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        val spec = KeyGenParameterSpec.Builder(
+            vaultAlias,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .build()
+        gen.init(spec)
+        return gen.generateKey()
+    }
+
+    private fun writeEncryptedVault(key: String, plaintext: String) {
+        if (key.isEmpty()) return
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateAesKey())
+        val iv = cipher.iv
+        val ciphertext = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
+        val payload = ByteArray(iv.size + ciphertext.size)
+        System.arraycopy(iv, 0, payload, 0, iv.size)
+        System.arraycopy(ciphertext, 0, payload, iv.size, ciphertext.size)
+        val encoded = Base64.encodeToString(payload, Base64.NO_WRAP)
+        getSharedPreferences(vaultPrefs, MODE_PRIVATE).edit().putString(key, encoded).apply()
+    }
+
+    private fun readEncryptedVault(key: String): String? {
+        if (key.isEmpty()) return null
+        val encoded = getSharedPreferences(vaultPrefs, MODE_PRIVATE).getString(key, null) ?: return null
+        return try {
+            val payload = Base64.decode(encoded, Base64.NO_WRAP)
+            if (payload.size <= 12) return null
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            val spec = GCMParameterSpec(128, payload, 0, 12)
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateAesKey(), spec)
+            val decoded = cipher.doFinal(payload, 12, payload.size - 12)
+            String(decoded, Charsets.UTF_8)
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun launchIntentSafely(intent: Intent, code: Int, result: MethodChannel.Result) {

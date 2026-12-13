@@ -1,6 +1,7 @@
 import AVFoundation
 import Flutter
 import Photos
+import Security
 import Speech
 import UIKit
 import UserNotifications
@@ -8,22 +9,103 @@ import UserNotifications
 @main
 @objc class AppDelegate: FlutterAppDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
   private var activePickerResult: FlutterResult?
+  private var hardwareBridge: FlutterMethodChannel?
+  private var initialDeepLink: String?
+  private let vaultService = "com.bitloggers.campaigngrid.vault"
 
   override func application(
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
     GeneratedPluginRegistrant.register(with: self)
+    if let launchUrl = launchOptions?[.url] as? URL {
+      initialDeepLink = launchUrl.absoluteString
+    }
     if let controller = window?.rootViewController as? FlutterViewController {
       let bridge = FlutterMethodChannel(
         name: "com.bitloggers.martech/hardware_bridge",
         binaryMessenger: controller.binaryMessenger
       )
+      hardwareBridge = bridge
       bridge.setMethodCallHandler { [weak self] call, result in
         self?.handleBridgeCall(call, result: result, host: controller)
       }
+
+      let vaultChannel = FlutterMethodChannel(
+        name: "com.bitloggers.martech/secure_vault",
+        binaryMessenger: controller.binaryMessenger
+      )
+      vaultChannel.setMethodCallHandler { [weak self] call, result in
+        self?.handleVaultCall(call, result: result)
+      }
     }
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+
+  override func application(
+    _ app: UIApplication,
+    open url: URL,
+    options: [UIApplication.OpenURLOptionsKey: Any] = [:]
+  ) -> Bool {
+    initialDeepLink = url.absoluteString
+    hardwareBridge?.invokeMethod("onDeepLink", arguments: url.absoluteString)
+    return true
+  }
+
+  private func handleVaultCall(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    let args = call.arguments as? [String: Any]
+    let key = args?["key"] as? String ?? ""
+    switch call.method {
+    case "readSecret":
+      result(readKeychainSecret(account: key))
+    case "writeSecret":
+      let value = args?["value"] as? String ?? ""
+      writeKeychainSecret(account: key, value: value)
+      result(nil)
+    case "deleteSecret":
+      deleteKeychainSecret(account: key)
+      result(nil)
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+
+  private func readKeychainSecret(account: String) -> String? {
+    guard !account.isEmpty else { return nil }
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: vaultService,
+      kSecAttrAccount as String: account,
+      kSecReturnData as String: true,
+      kSecMatchLimit as String: kSecMatchLimitOne
+    ]
+    var item: CFTypeRef?
+    let status = SecItemCopyMatching(query as CFDictionary, &item)
+    guard status == errSecSuccess, let data = item as? Data else { return nil }
+    return String(data: data, encoding: .utf8)
+  }
+
+  private func writeKeychainSecret(account: String, value: String) {
+    guard !account.isEmpty, let data = value.data(using: .utf8) else { return }
+    deleteKeychainSecret(account: account)
+    let item: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: vaultService,
+      kSecAttrAccount as String: account,
+      kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+      kSecValueData as String: data
+    ]
+    SecItemAdd(item as CFDictionary, nil)
+  }
+
+  private func deleteKeychainSecret(account: String) {
+    guard !account.isEmpty else { return }
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: vaultService,
+      kSecAttrAccount as String: account
+    ]
+    SecItemDelete(query as CFDictionary)
   }
 
   private func handleBridgeCall(
@@ -35,6 +117,10 @@ import UserNotifications
     let kind = args?["type"] as? String ?? ""
 
     switch call.method {
+    case "getInitialDeepLink":
+      let link = initialDeepLink
+      initialDeepLink = nil
+      result(link)
     case "checkPermission":
       queryGrantStatus(kind: kind, result: result)
     case "requestPermission":
