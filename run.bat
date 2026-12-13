@@ -1,10 +1,10 @@
 @echo off
 setlocal enabledelayedexpansion
 
-title CampaignGrid — Bit Loggers Mobile App Launcher
+title CampaignGrid -- Bit Loggers Mobile App Launcher
 
 echo ======================================================================
-echo          CAMPAIGNGRID — CAMPAIGN MANAGEMENT PLATFORM
+echo          CAMPAIGNGRID -- CAMPAIGN MANAGEMENT PLATFORM
 echo          Mobile Application Launcher (Flutter + TimescaleDB)
 echo ======================================================================
 echo.
@@ -31,47 +31,72 @@ echo.
 set "ROOT_DIR=%~dp0"
 if "%ROOT_DIR:~-1%"=="\" set "ROOT_DIR=%ROOT_DIR:~0,-1%"
 
-:: 2. Check / Start Docker container bitloggers-timescaledb
-echo [*] Checking dedicated TimescaleDB container (bitloggers-timescaledb)...
-where docker >nul 2>nul
-if %errorlevel% equ 0 (
-    docker --context default ps >nul 2>nul
-    if !errorlevel! neq 0 (
-        if exist "C:\Program Files\Docker\Docker\Docker Desktop.exe" (
-            echo [*] Docker Desktop is not running. Launching Docker Desktop...
-            start "" "C:\Program Files\Docker\Docker\Docker Desktop.exe"
-            echo [*] Waiting 12 seconds for Docker daemon...
-            ping 127.0.0.1 -n 12 >nul
-        )
-    )
-    docker --context default ps -a --format "{{.Names}}" 2>nul | findstr /i "^bitloggers-timescaledb$" >nul 2>nul
-    if !errorlevel! equ 0 (
-        docker --context default ps --format "{{.Names}}" 2>nul | findstr /i "^bitloggers-timescaledb$" >nul 2>nul
-        if !errorlevel! neq 0 (
-            echo [*] Starting existing container bitloggers-timescaledb on port 5438...
-            docker --context default start bitloggers-timescaledb >nul 2>nul
-        ) else (
-            echo [OK] bitloggers-timescaledb is running on port 5438.
-        )
-    ) else (
-        echo [*] Attempting to create and start bitloggers-timescaledb on port 5438...
-        docker --context default run -d --name bitloggers-timescaledb -p 5438:5432 -e POSTGRES_USER=bitloggers -e POSTGRES_PASSWORD=bitloggers_password -e POSTGRES_DB=bit_loggers timescale/timescaledb:2.28.3-pg17-oss 2>nul
-    )
-) else (
-    echo [!] Docker command not in PATH; skipping Docker check.
+:: 2. Check / Start TimescaleDB
+echo [*] Checking TimescaleDB availability...
+
+:: Step 2a: Check if port 5438 is ALREADY listening
+netstat -ano | findstr /r ":5438.*LISTENING" >nul 2>nul && (
+    echo [OK] TimescaleDB is already active on port 5438.
+    goto CHECK_BACKEND
 )
+
+:: Step 2b: Port 5438 not listening. Check if Docker is available in PATH
+where docker >nul 2>nul || (
+    echo [!] Docker command not found in PATH.
+    echo [i] TimescaleDB container will be skipped; Flutter client will run in offline mode.
+    goto CHECK_BACKEND
+)
+
+:: Step 2c: Non-blocking process check: is Docker Desktop running in memory?
+set "DOCKER_RUNNING=0"
+tasklist /FI "IMAGENAME eq Docker Desktop.exe" 2>nul | findstr /i "Docker Desktop.exe" >nul 2>nul && set "DOCKER_RUNNING=1"
+tasklist /FI "IMAGENAME eq com.docker.backend.exe" 2>nul | findstr /i "com.docker.backend.exe" >nul 2>nul && set "DOCKER_RUNNING=1"
+
+if "!DOCKER_RUNNING!"=="0" (
+    echo [!] Docker Desktop is not currently running.
+    if exist "C:\Program Files\Docker\Docker\Docker Desktop.exe" (
+        echo [*] Launching Docker Desktop in the background...
+        start "" "C:\Program Files\Docker\Docker\Docker Desktop.exe" 2>nul
+        echo [i] Docker Desktop is initializing in background.
+        echo [i] You can proceed with Flutter launch immediately (offline / mock data mode).
+    ) else (
+        echo [i] TimescaleDB skipped. Flutter will run with built-in mock and offline sync.
+    )
+    goto CHECK_BACKEND
+)
+
+:: Step 2d: Docker Desktop IS running in memory. Check/start container
+echo [*] Docker Desktop detected. Checking bitloggers-timescaledb container...
+docker ps -a --format "{{.Names}}" 2>nul | findstr /i "^bitloggers-timescaledb$" >nul 2>nul && (
+    docker ps --format "{{.Names}}" 2>nul | findstr /i "^bitloggers-timescaledb$" >nul 2>nul && (
+        echo [OK] bitloggers-timescaledb is running on port 5438.
+    ) || (
+        echo [*] Starting existing container bitloggers-timescaledb on port 5438...
+        docker start bitloggers-timescaledb >nul 2>nul
+    )
+) || (
+    echo [*] Creating container bitloggers-timescaledb on port 5438...
+    docker run -d --name bitloggers-timescaledb -p 5438:5432 -e POSTGRES_USER=bitloggers -e POSTGRES_PASSWORD=bitloggers_password -e POSTGRES_DB=bit_loggers timescale/timescaledb:2.28.3-pg17-oss 2>nul
+)
+
+:CHECK_BACKEND
 echo.
 
 :: 3. Start Backend Server if not already active on port 3000
 echo [*] Checking Backend API Server on port 3000...
-netstat -ano | findstr /r ":3000.*LISTENING" >nul 2>nul
-if %errorlevel% neq 0 (
-    echo [*] Starting Backend Server in background window...
-    cd /d "%ROOT_DIR%"
-    start "Bit Loggers Backend API (PostgreSQL + TimescaleDB)" /min cmd /c "node server/start.js"
-    ping 127.0.0.1 -n 3 >nul
-) else (
+netstat -ano | findstr /r ":3000.*LISTENING" >nul 2>nul && (
     echo [OK] Backend API Server is already active on http://localhost:3000.
+) || (
+    netstat -ano | findstr /r ":5438.*LISTENING" >nul 2>nul && (
+        echo [*] Starting Backend Server in background window...
+        cd /d "%ROOT_DIR%"
+        start "Bit Loggers Backend API (PostgreSQL + TimescaleDB)" /min cmd /c "node server/start.js"
+        ping 127.0.0.1 -n 3 >nul
+        echo [OK] Backend server started on http://localhost:3000.
+    ) || (
+        echo [INFO] TimescaleDB is not active; skipping backend server launch.
+        echo [INFO] Flutter application will run in full offline / mock data mode.
+    )
 )
 echo.
 
@@ -96,7 +121,7 @@ if /i "%~1"=="test" goto RUN_TESTS
 echo ======================================================================
 echo  Choose how you want to run the Flutter Mobile Application:
 echo ======================================================================
-echo  [1] Run on Windows Desktop (Native desktop client - fast ^& immediate)
+echo  [1] Run on Windows Desktop (Native desktop client - fast and immediate)
 echo  [2] Run on Connected Android Device or Emulator (Mobile)
 echo  [3] Run on Chrome (Web Preview / Debugger)
 echo  [4] List all connected devices (flutter devices)
@@ -165,9 +190,9 @@ goto MENU
 :RUN_TESTS
 echo.
 echo [*] Running 14/14 LLD Architecture Tests against TimescaleDB...
-cd /d "%~dp0"
+cd /d "%ROOT_DIR%"
 node tests/run-all-tests.js
-cd /d "%~dp0bit_loggers_app"
+cd /d "%ROOT_DIR%\bit_loggers_app"
 echo.
 pause
 goto MENU
