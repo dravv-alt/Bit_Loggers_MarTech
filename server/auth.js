@@ -411,13 +411,15 @@ export class AuthService {
       });
 
       const verifyToken = await this._createUserVerificationToken(client, userId, 'email_verify', VERIFY_TTL_SECONDS);
+      const appUrl = String(process.env.APP_BASE_URL || '').trim().replace(/\/+$/, '');
+      const verifyLink = appUrl ? ` Verify link: ${appUrl}/?verify=${verifyToken}` : '';
       await this._enqueueOutboxEmail(client, {
         orgId: org.org_id,
         eventType: 'AUTH_EMAIL_VERIFICATION',
         recipientId: userId,
         recipientEmail: cleanEmail,
         title: 'Verify your CampaignGrid email',
-        message: `Welcome to ${org.name}. Confirm your email using token ${verifyToken}.`,
+        message: `Welcome to ${org.name}. Confirm your email using token ${verifyToken}.${verifyLink}`,
       });
 
       const userRow = { user_id: userId, id: userId, name: cleanName, email: cleanEmail, role, org_id: org.org_id, team_id: teamId, assigned_client_ids: [], email_verified: false };
@@ -748,13 +750,15 @@ export class AuthService {
       const resetToken = await this._createUserVerificationToken(client, user.user_id, 'password_reset', RESET_TTL_SECONDS);
       const memberships = await this.getUserMemberships(client, user.user_id);
       const orgId = memberships[0]?.org_id || 'org-demo-bitloggers';
+      const appUrl = String(process.env.APP_BASE_URL || '').trim().replace(/\/+$/, '');
+      const resetLink = appUrl ? ` Reset link: ${appUrl}/?reset=${resetToken}` : '';
       await this._enqueueOutboxEmail(client, {
         orgId,
         eventType: 'AUTH_PASSWORD_RESET',
         recipientId: user.user_id,
         recipientEmail: user.email,
         title: 'Reset your CampaignGrid password',
-        message: `Use password reset token ${resetToken} within 60 minutes.`,
+        message: `Use password reset token ${resetToken} within 60 minutes.${resetLink}`,
       });
       return { accepted: true, ...(process.env.NODE_ENV !== 'production' ? { dev_reset_token: resetToken } : {}) };
     });

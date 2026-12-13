@@ -13,9 +13,12 @@ import { AuthService } from './auth.js';
 import { OrganizationService } from './orgs.js';
 import {
   authRateLimitKey,
+  buildAndroidAssetLinks,
+  buildAppleAppSiteAssociation,
   createCorsOptions,
   createRateLimiter,
   createSecurityHeadersMiddleware,
+  getPublicRuntimeConfig,
   validateProductionEnvironment,
 } from './security.js';
 import { generateEnterpriseSyntheticData } from './synthetic-data.js';
@@ -118,6 +121,18 @@ export async function createApp() {
     } catch (err) {
       res.status(503).json({ ready: false, error: err.message });
     }
+  });
+
+  app.get('/api/config/public', (req, res) => {
+    res.json(getPublicRuntimeConfig());
+  });
+
+  app.get('/.well-known/assetlinks.json', (req, res) => {
+    res.json(buildAndroidAssetLinks());
+  });
+
+  app.get('/.well-known/apple-app-site-association', (req, res) => {
+    res.type('application/json').json(buildAppleAppSiteAssociation());
   });
 
   app.get('/api/state-machines', (req, res) => {
@@ -1108,7 +1123,11 @@ export async function createApp() {
 
   // Catch-all SPA route for landing page
   app.get('*', (req, res, next) => {
-    if (req.path.startsWith('/api') || req.path.startsWith('/campaigns')) {
+    if (
+      req.path.startsWith('/api') ||
+      req.path.startsWith('/campaigns') ||
+      req.path.startsWith('/.well-known')
+    ) {
       return next();
     }
     const indexPath = path.join(reactDist, 'index.html');

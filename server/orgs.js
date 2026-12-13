@@ -295,6 +295,8 @@ export class OrganizationService {
         [inviteId, orgId, teamId || null, cleanEmail, roleNorm, digest, actor.id, expiresAt],
       );
 
+      const appUrl = String(process.env.APP_BASE_URL || '').trim().replace(/\/+$/, '');
+      const inviteLink = appUrl ? ` Join link: ${appUrl}/?invite=${rawToken}` : '';
       await client.query(
         `INSERT INTO outbox_events (event_id, org_id, event_type, payload, status, created_at, next_retry_at)
          VALUES ($1, $2, 'TEAM_INVITATION_EMAIL', $3, 'PENDING', NOW(), NOW())`,
@@ -305,7 +307,7 @@ export class OrganizationService {
             recipients: [actor.id],
             recipient_emails: [cleanEmail],
             title: `Invitation to join ${orgName}`,
-            message: `${actor.name} invited you as ${ORG_ROLES[roleNorm]?.label || roleNorm}. Invite token: ${rawToken}`,
+            message: `${actor.name} invited you as ${ORG_ROLES[roleNorm]?.label || roleNorm}. Invite token: ${rawToken}${inviteLink}`,
           }),
         ],
       );

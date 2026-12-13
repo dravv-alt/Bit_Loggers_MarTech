@@ -3,9 +3,18 @@ import { DIAGNOSTIC_EVENTS } from './diagnostics.js';
 import { OUTBOX_DELIVERY_MACHINE } from './state-machines.js';
 
 export class EmailService {
-  constructor({ isFailing = false, providerName = 'MockSMTP' } = {}) {
+  constructor({
+    isFailing = false,
+    providerName = 'MockSMTP',
+    webhookUrl = process.env.OUTBOX_WEBHOOK_URL || '',
+    webhookSecret = process.env.OUTBOX_WEBHOOK_SECRET || '',
+    fetchImpl = fetch,
+  } = {}) {
     this.isFailing = isFailing;
-    this.providerName = providerName;
+    this.webhookUrl = String(webhookUrl || '').trim();
+    this.webhookSecret = String(webhookSecret || '').trim();
+    this.fetchImpl = fetchImpl;
+    this.providerName = this.webhookUrl ? 'WebhookMailer' : providerName;
   }
 
   setFailing(failing) {
@@ -19,6 +28,37 @@ export class EmailService {
       err.code = 'EMAIL_GATEWAY_TIMEOUT';
       throw err;
     }
+
+    if (this.webhookUrl) {
+      const headers = { 'Content-Type': 'application/json' };
+      if (this.webhookSecret) {
+        headers.Authorization = `Bearer ${this.webhookSecret}`;
+      }
+      const res = await this.fetchImpl(this.webhookUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          to: Array.isArray(to) ? to : [to].filter(Boolean),
+          subject,
+          body,
+          metadata,
+          sent_at: new Date().toISOString(),
+        }),
+      });
+      if (!res || !res.ok) {
+        const err = new Error(
+          `EmailWebhookDeliveryFailed: HTTP ${res?.status || 'UNKNOWN'} from transactional mail webhook`,
+        );
+        err.code = `EMAIL_WEBHOOK_HTTP_${res?.status || 'ERROR'}`;
+        throw err;
+      }
+      return {
+        messageId: `msg-${crypto.randomUUID().slice(0, 8)}`,
+        provider: 'WebhookMailer',
+        deliveredAt: new Date().toISOString(),
+      };
+    }
+
     return {
       messageId: `msg-${crypto.randomUUID().slice(0, 8)}`,
       provider: this.providerName,
