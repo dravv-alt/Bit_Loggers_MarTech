@@ -1,22 +1,101 @@
 import { resolveJwtSecret } from './auth.js';
 
 const LOCAL_ORIGIN_PATTERN = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
+const PLACEHOLDER_SECRET_PATTERN =
+  /^(change[-_]?me|replace[-_]?with|dev[-_]?secret|example|test[-_]?secret|bitloggers[-_]?password)/i;
 
 /**
  * Validates critical security configuration at server startup.
- * Fails fast in production when weak or unsafe defaults are present.
+ * Fails fast in production when weak, wildcard, or unsafe defaults are present.
  */
 export function validateProductionEnvironment(env = process.env) {
-  resolveJwtSecret(env);
+  const secret = resolveJwtSecret(env);
 
   if (env.NODE_ENV === 'production') {
+    if (PLACEHOLDER_SECRET_PATTERN.test(secret)) {
+      throw new Error('FATAL: JWT_SECRET cannot use a placeholder or example value in production.');
+    }
     if (env.ALLOW_DEMO_AUTH === 'true') {
       throw new Error('FATAL: ALLOW_DEMO_AUTH cannot be enabled in production.');
     }
     if (!String(env.DATABASE_URL || '').trim()) {
       throw new Error('FATAL: DATABASE_URL environment variable must be configured in production.');
     }
+    const rawOrigins = String(env.ALLOWED_ORIGINS || '').trim();
+    if (rawOrigins.includes('*')) {
+      throw new Error('FATAL: ALLOWED_ORIGINS cannot contain wildcard "*" in production.');
+    }
+    if (rawOrigins && env.ALLOW_INSECURE_HTTP_ORIGINS !== 'true') {
+      for (const origin of parseAllowedOrigins(env)) {
+        if (!origin.startsWith('https://')) {
+          throw new Error(
+            `FATAL: Production ALLOWED_ORIGINS entry "${origin}" must use https://.`,
+          );
+        }
+      }
+    }
   }
+}
+
+export function resolveAppBaseUrl(env = process.env) {
+  return String(env.APP_BASE_URL || '').trim().replace(/\/+$/, '');
+}
+
+export function buildAndroidAssetLinks(env = process.env) {
+  const packageName = String(env.ANDROID_APP_ID || 'com.bitloggers.campaigngrid').trim();
+  const fingerprints = String(env.ANDROID_SHA256_CERT_FINGERPRINTS || '')
+    .split(',')
+    .map((fp) => fp.trim().toUpperCase())
+    .filter(Boolean);
+
+  if (!packageName || fingerprints.length === 0) {
+    return [];
+  }
+  return [
+    {
+      relation: ['delegate_permission/common.handle_all_urls'],
+      target: {
+        namespace: 'android_app',
+        package_name: packageName,
+        sha256_cert_fingerprints: fingerprints,
+      },
+    },
+  ];
+}
+
+export function buildAppleAppSiteAssociation(env = process.env) {
+  const iosAppId = String(env.IOS_APP_ID || '').trim();
+  const details = iosAppId
+    ? [
+        {
+          appIDs: [iosAppId],
+          components: [
+            { '/': '/invite*', comment: 'Team invitation onboarding link' },
+            { '/': '/reset-password*', comment: 'Password recovery link' },
+            { '/': '/verify-email*', comment: 'Email verification link' },
+          ],
+        },
+      ]
+    : [];
+
+  return {
+    applinks: {
+      details,
+    },
+  };
+}
+
+export function getPublicRuntimeConfig(env = process.env) {
+  return {
+    environment: env.NODE_ENV || 'development',
+    google_sso_configured: Boolean(String(env.GOOGLE_CLIENT_ID || '').trim()),
+    gemini_configured: Boolean(String(env.GEMINI_API_KEY || '').trim()),
+    outbox_delivery_mode: String(env.OUTBOX_WEBHOOK_URL || '').trim()
+      ? 'webhook'
+      : 'local_stub',
+    app_base_url: resolveAppBaseUrl(env) || null,
+    android_app_links_configured: buildAndroidAssetLinks(env).length > 0,
+  };
 }
 
 export function parseAllowedOrigins(env = process.env) {

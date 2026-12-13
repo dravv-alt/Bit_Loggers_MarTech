@@ -7,11 +7,13 @@ const PORT = process.env.PORT || 3000;
 async function bootstrap() {
   const { app, db, workflow, outbox } = await createApp();
 
-  // Seed initial enterprise synthetic data and calendar flight schedules in PostgreSQL + TimescaleDB
-  try {
-    await generateEnterpriseSyntheticData(workflow, db);
-  } catch (err) {
-    console.warn('[BOOTSTRAP] Could not run synthetic data generation:', err.message);
+  // Seed initial enterprise synthetic data only in development or when explicitly opted in
+  if (process.env.NODE_ENV !== 'production' || process.env.SEED_DEMO_DATA === 'true') {
+    try {
+      await generateEnterpriseSyntheticData(workflow, db);
+    } catch (err) {
+      console.warn('[BOOTSTRAP] Could not run synthetic data generation:', err.message);
+    }
   }
 
   // Background worker polling transactional outbox every 4 seconds

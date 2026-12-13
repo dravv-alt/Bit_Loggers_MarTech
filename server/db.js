@@ -7,10 +7,50 @@ const { Pool } = pg;
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+const LOCAL_DB_HOSTS = new Set(['localhost', '127.0.0.1', '::1', 'timescaledb', 'postgres']);
+
+export function resolveDbSslOptions(
+  env = process.env,
+  connectionString = env.DATABASE_URL || '',
+) {
+  const sslFlag = String(env.PG_SSL || '').trim().toLowerCase();
+  const rawUrl = String(connectionString || '').trim();
+  const hasRequireMode = /sslmode=(require|verify-ca|verify-full)/i.test(rawUrl);
+  const hasDisableMode = /sslmode=disable/i.test(rawUrl);
+
+  if (sslFlag === 'false' || hasDisableMode) {
+    return false;
+  }
+
+  let hostname = '';
+  try {
+    hostname = new URL(rawUrl).hostname.toLowerCase();
+  } catch (_) {}
+
+  const isLocalHost = !hostname || LOCAL_DB_HOSTS.has(hostname);
+  const enableSsl =
+    sslFlag === 'true' ||
+    hasRequireMode ||
+    (env.NODE_ENV === 'production' && !isLocalHost);
+
+  if (!enableSsl) {
+    return false;
+  }
+
+  return {
+    rejectUnauthorized: env.PG_SSL_REJECT_UNAUTHORIZED === 'true',
+  };
+}
+
+const DATABASE_URL =
+  process.env.DATABASE_URL ||
+  'postgres://bitloggers:bitloggers_password@127.0.0.1:5438/bit_loggers';
+
 // Configure TimescaleDB / PostgreSQL connection
 export const pool = new Pool({
-  connectionString: process.env.DATABASE_URL || 'postgres://bitloggers:bitloggers_password@127.0.0.1:5438/bit_loggers',
-  max: 20,
+  connectionString: DATABASE_URL,
+  ssl: resolveDbSslOptions(process.env, DATABASE_URL),
+  max: Number(process.env.PG_POOL_MAX) || 20,
   idleTimeoutMillis: 30000,
   connectionTimeoutMillis: 5000,
 });
