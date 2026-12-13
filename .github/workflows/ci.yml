@@ -1,0 +1,113 @@
+name: CI Verification Pipeline
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend-and-web:
+    name: Backend & Web Build + Tests
+    runs-on: ubuntu-latest
+    services:
+      timescaledb:
+        image: timescale/timescaledb:2.28.3-pg17-oss
+        env:
+          POSTGRES_USER: bitloggers
+          POSTGRES_PASSWORD: bitloggers_password
+          POSTGRES_DB: bit_loggers
+        ports:
+          - 5438:5432
+        options: >-
+          --health-cmd="pg_isready -U bitloggers -d bit_loggers"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run offline backend & transport tests
+        run: npm run test:unit
+
+      - name: Run PostgreSQL + TimescaleDB integration suites
+        env:
+          NODE_ENV: test
+          DATABASE_URL: postgres://bitloggers:bitloggers_password@127.0.0.1:5438/bit_loggers
+          JWT_SECRET: ci-integration-jwt-signing-secret-min-32-chars!!
+          PG_SSL: 'false'
+        run: npm run test:integration
+
+      - name: TypeScript typecheck & Vite production bundle
+        run: |
+          npm run typecheck
+          npm run build
+
+  flutter-mobile:
+    name: Flutter Analysis, Tests & Android APK Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Flutter SDK 3.24.4
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.4'
+          channel: 'stable'
+          cache: true
+
+      - name: Install Dart/Flutter dependencies
+        working-directory: bit_loggers_app
+        run: flutter pub get
+
+      - name: Static analysis across Prod Fix #6 modules & tests
+        working-directory: bit_loggers_app
+        run: >-
+          flutter analyze
+          lib/main.dart
+          lib/models/models.dart
+          lib/services/api_service.dart
+          lib/services/secure_token_store.dart
+          lib/state/campaign_state_machine.dart
+          lib/v3/v3_auth_onboarding.dart
+          lib/v3/v3_org_settings_sheet.dart
+          lib/v3/v3_shell.dart
+          lib/v3/v3_sidebar.dart
+          lib/v3/v3_detail_drawer.dart
+          lib/v3/v3_analytics_view.dart
+          lib/v3/v3_pipeline_view.dart
+          lib/v3/v3_components.dart
+          test/auth_rbac_play_test.dart
+          test/widget_test.dart
+
+      - name: Run Flutter auth, RBAC & onboarding tests
+        working-directory: bit_loggers_app
+        run: flutter test test/auth_rbac_play_test.dart test/widget_test.dart
+
+      - name: Verify Android release build compiles cleanly
+        working-directory: bit_loggers_app
+        run: >-
+          flutter build apk --release
+          --dart-define=CAMPAIGNGRID_API_URL=https://api.campaigngrid.io
