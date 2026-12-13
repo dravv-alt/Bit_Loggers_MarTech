@@ -53,6 +53,31 @@ class _V3AnalyticsViewState extends State<V3AnalyticsView> {
   @override
   Widget build(BuildContext context) {
     final p = widget.palette;
+    final orgCaps = widget.api.currentCapabilities;
+    if (!orgCaps.canViewCrossClientAnalytics) {
+      return V3DashedBox(
+        palette: p,
+        borderRadius: 16,
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.lock_outline_rounded, size: 28, color: p.iconSecondary),
+            const SizedBox(height: 10),
+            Text(
+              'Cross-client analytics restricted',
+              style: V3Tokens.headline(p),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              'Role "${orgCaps.roleLabel}" does not include cross-client margin or executive ROI telemetry. Ask an Organization Owner or Admin if workspace-level analytics access is needed.',
+              textAlign: TextAlign.center,
+              style: V3Tokens.bodyRegular(p),
+            ),
+          ],
+        ),
+      );
+    }
     final kpis = (_analytics['summary']?['kpis'] as Map?) ?? {};
     final cvrAct = _num(kpis['conversionRate']?['actual'], 4.1);
     final cvrProj = _num(kpis['conversionRate']?['projected'], 3.8);

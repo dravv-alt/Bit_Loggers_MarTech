@@ -18,6 +18,7 @@ class V3PipelineView extends StatefulWidget {
   final User currentUser;
   final V3Palette palette;
   final String initialViewMode;
+  final double spendCeilingUsd;
   final void Function(String campaignId, {String initialTab}) onInspectCampaign;
   final ValueChanged<Campaign> onEditCampaign;
   final ValueChanged<String> onSubmitCampaign;
@@ -28,6 +29,7 @@ class V3PipelineView extends StatefulWidget {
     required this.currentUser,
     required this.palette,
     this.initialViewMode = 'board',
+    this.spendCeilingUsd = 50000.0,
     required this.onInspectCampaign,
     required this.onEditCampaign,
     required this.onSubmitCampaign,
@@ -456,7 +458,11 @@ class _V3PipelineViewState extends State<V3PipelineView> {
     final ver = camp.currentVersion;
     final roi = ver?.kpiProjected.roi ?? 4.2;
     final cpa = ver?.kpiProjected.cpa ?? 22.0;
-    final caps = CampaignStateMachine.evaluate(camp, widget.currentUser);
+    final caps = CampaignStateMachine.evaluate(
+      camp,
+      widget.currentUser,
+      spendCeilingUsd: widget.spendCeilingUsd,
+    );
     final lockedByOther = caps.lockInfo.isHeldByOther;
 
     final ownerDisplay = V3Tokens.cleanPersonName(

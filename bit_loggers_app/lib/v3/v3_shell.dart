@@ -2,7 +2,6 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../core/mobile_permission_manager.dart';
-import '../core/mobile_permission_manager.dart';
 import '../models/models.dart';
 import '../services/api_service.dart';
 import '../services/in_app_notification_service.dart';
@@ -14,6 +13,7 @@ import 'v3_components.dart';
 import 'v3_detail_drawer.dart';
 import 'v3_governance_view.dart';
 import 'v3_notifications_view.dart';
+import 'v3_org_settings_sheet.dart';
 import 'v3_pipeline_view.dart';
 import 'v3_proposal_studio_modal.dart';
 import 'v3_sidebar.dart';
@@ -35,6 +35,8 @@ class V3Shell extends StatefulWidget {
   final String initialSection;
   final String initialPipelineView;
   final String initialGovernanceTab;
+  final VoidCallback? onSignedOut;
+  final Future<void> Function()? onSessionUpdated;
 
   const V3Shell({
     super.key,
@@ -45,6 +47,8 @@ class V3Shell extends StatefulWidget {
     this.initialSection = 'pipeline',
     this.initialPipelineView = 'board',
     this.initialGovernanceTab = 'audit',
+    this.onSignedOut,
+    this.onSessionUpdated,
   });
 
   @override
@@ -158,13 +162,46 @@ class _V3ShellState extends State<V3Shell> {
     );
   }
 
-  void _selectUser(User u) {
-    setState(() => widget.api.currentUser = u);
-    _loadWorkspace();
+  Future<void> _selectUser(User u) async {
+    if (widget.api.hasAuthenticatedJwt) {
+      try {
+        await widget.api.demoLogin(u.id);
+      } catch (_) {
+        await widget.api.activateOfflineDemoSession(u);
+      }
+    } else {
+      widget.api.currentUser = u;
+    }
+    if (!mounted) return;
+    setState(() {});
+    await widget.onSessionUpdated?.call();
+    await _loadWorkspace();
     _pushToast(
       'Operating as ${u.name}',
-      'Active permissions switched to ${u.role} role.',
+      'Active permissions switched to ${roleDisplayLabel(u.role)}.',
       'information',
+    );
+  }
+
+  void _openOrgSettings(V3Palette p) {
+    showDialog<void>(
+      context: context,
+      builder: (_) => V3OrgSettingsSheet(
+        api: widget.api,
+        palette: p,
+        isDark: widget.isDark,
+        onToggleDark: widget.onToggleDark,
+        activeVersion: 'v3',
+        onSwitchVersion: widget.onSwitchVersion,
+        onWorkspaceUpdated: () async {
+          if (mounted) setState(() {});
+          await widget.onSessionUpdated?.call();
+          await _loadWorkspace();
+        },
+        onSignedOut: () {
+          widget.onSignedOut?.call();
+        },
+      ),
     );
   }
 
@@ -257,6 +294,14 @@ class _V3ShellState extends State<V3Shell> {
                           activeVersion: 'v3',
                           onSwitchVersion: widget.onSwitchVersion,
                           searchFocusTrigger: _searchFocusTrigger,
+                          organization: widget.api.currentOrganization,
+                          onOpenOrgSettings: () => _openOrgSettings(p),
+                          onSignOut: widget.onSignedOut == null
+                              ? null
+                              : () async {
+                                  await widget.api.logout();
+                                  widget.onSignedOut?.call();
+                                },
                         ),
                         const SizedBox(width: 16),
                       ],
@@ -329,6 +374,14 @@ class _V3ShellState extends State<V3Shell> {
                             activeVersion: 'v3',
                             onSwitchVersion: widget.onSwitchVersion,
                             searchFocusTrigger: _searchFocusTrigger,
+                            organization: widget.api.currentOrganization,
+                            onOpenOrgSettings: () => _openOrgSettings(p),
+                            onSignOut: widget.onSignedOut == null
+                                ? null
+                                : () async {
+                                    await widget.api.logout();
+                                    widget.onSignedOut?.call();
+                                  },
                           ),
                         ),
                       ],
@@ -509,9 +562,37 @@ class _V3ShellState extends State<V3Shell> {
                     ),
                   ),
                 _buildBellButton(p),
+                InkWell(
+                  onTap: () => _openOrgSettings(p),
+                  borderRadius: BorderRadius.circular(10),
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: 36),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                      decoration: BoxDecoration(
+                        color: p.bgPrimary,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: p.borderDefault),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.apartment_outlined, size: 15, color: p.iconSecondary),
+                          const SizedBox(width: 6),
+                          Text(
+                            roleDisplayLabel(user.role),
+                            style: V3Tokens.caption(p, color: p.textPrimary),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
                 if (CampaignStateMachine.canCreateCampaign(user))
                   V3Button(
-                    label: 'New brief',
+                    label: normalizeRole(user.role) == 'client_guest'
+                        ? 'Request brief'
+                        : 'New brief',
                     icon: Icons.add_rounded,
                     variant: V3ButtonVariant.primary,
                     small: isCompact,
@@ -707,6 +788,7 @@ class _V3ShellState extends State<V3Shell> {
           currentUser: user,
           palette: p,
           initialViewMode: widget.initialPipelineView,
+          spendCeilingUsd: widget.api.currentOrganization?.spendCeilingUsd ?? 50000.0,
           onInspectCampaign: (cid, {initialTab = 'overview'}) => setState(() {
             _inspectInitialTab = initialTab;
             _inspectCampaignId = cid;

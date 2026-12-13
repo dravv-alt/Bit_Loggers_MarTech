@@ -54,7 +54,9 @@ class _V3DetailDrawerState extends State<V3DetailDrawer> {
   // Comment state
   final TextEditingController _commentCtrl = TextEditingController();
   bool _sendingComment = false;
+  bool _commentInternalOnly = false;
   bool _togglingLock = false;
+  bool _completingFlight = false;
 
   static const _channels = ['Social', 'Search', 'Email', 'Display', 'Video', 'Influencer'];
 
@@ -227,16 +229,43 @@ class _V3DetailDrawerState extends State<V3DetailDrawer> {
     }
   }
 
+  Future<void> _completeFlight() async {
+    final c = _campaign;
+    if (c == null) return;
+    setState(() => _completingFlight = true);
+    try {
+      await widget.api.completeCampaign(c.campaignId);
+      widget.onNotify(
+        'Campaign archived',
+        '${c.title} marked Completed cleanly.',
+        'success',
+      );
+      await _load();
+      await widget.onMutated();
+    } catch (e) {
+      widget.onNotify('Action blocked', e.toString(), 'error');
+    } finally {
+      if (mounted) setState(() => _completingFlight = false);
+    }
+  }
+
   Future<void> _postComment() async {
     final c = _campaign;
     final txt = _commentCtrl.text.trim();
     if (c == null || txt.isEmpty) return;
     setState(() => _sendingComment = true);
     try {
-      await widget.api.postDiscussion(c.campaignId, txt);
+      final orgCaps = widget.api.currentCapabilities;
+      await widget.api.postDiscussion(
+        c.campaignId,
+        txt,
+        isInternalOnly: orgCaps.canPostInternalNotes ? _commentInternalOnly : false,
+      );
       _commentCtrl.clear();
       await _load();
       await widget.onMutated();
+    } catch (e) {
+      widget.onNotify('Comment blocked', e.toString(), 'error');
     } finally {
       if (mounted) setState(() => _sendingComment = false);
     }
@@ -253,8 +282,13 @@ class _V3DetailDrawerState extends State<V3DetailDrawer> {
       ..sort((a, b) => a.versionNo.compareTo(b.versionNo));
     final curVer = camp?.currentVersion ?? (versions.isNotEmpty ? versions.last : null);
     final prevVer = versions.length > 1 ? versions[versions.length - 2] : null;
+    final ceiling = widget.api.currentOrganization?.spendCeilingUsd ?? 50000.0;
     final caps = camp != null
-        ? CampaignStateMachine.evaluate(camp, widget.api.currentUser)
+        ? CampaignStateMachine.evaluate(
+            camp,
+            widget.api.currentUser,
+            spendCeilingUsd: ceiling,
+          )
         : null;
     final canEdit = caps?.canEdit ?? false;
     final canApprove = caps?.canReview ?? false;
@@ -327,6 +361,15 @@ class _V3DetailDrawerState extends State<V3DetailDrawer> {
                       );
 
                       final actionButtons = [
+                        if (camp != null && (caps?.canComplete ?? false))
+                          V3Button(
+                            label: _completingFlight ? 'Archiving…' : 'Complete flight',
+                            icon: Icons.check_circle_outline_rounded,
+                            small: true,
+                            variant: V3ButtonVariant.primary,
+                            palette: p,
+                            onTap: _completingFlight ? null : _completeFlight,
+                          ),
                         if (camp != null && canEdit) ...[
                           V3Button(
                             label: _togglingLock
@@ -572,7 +615,11 @@ class _V3DetailDrawerState extends State<V3DetailDrawer> {
     }
 
     if (_activeTab == 'review') {
-      final caps = CampaignStateMachine.evaluate(camp, widget.api.currentUser);
+      final caps = CampaignStateMachine.evaluate(
+        camp,
+        widget.api.currentUser,
+        spendCeilingUsd: widget.api.currentOrganization?.spendCeilingUsd ?? 50000.0,
+      );
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -744,7 +791,11 @@ class _V3DetailDrawerState extends State<V3DetailDrawer> {
     }
 
     if (_activeTab == 'schedule') {
-      final caps = CampaignStateMachine.evaluate(camp, widget.api.currentUser);
+      final caps = CampaignStateMachine.evaluate(
+        camp,
+        widget.api.currentUser,
+        spendCeilingUsd: widget.api.currentOrganization?.spendCeilingUsd ?? 50000.0,
+      );
       final ready = caps.canSchedule;
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -845,10 +896,16 @@ class _V3DetailDrawerState extends State<V3DetailDrawer> {
     }
 
     if (_activeTab == 'discussions') {
+      final orgCaps = widget.api.currentCapabilities;
+      final visibleMessages = orgCaps.canViewInternalNotes
+          ? _discussions
+          : _discussions.where((m) => !m.isInternalOnly).toList();
+      final canPostAny =
+          orgCaps.canPostClientComments || orgCaps.canPostInternalNotes;
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (_discussions.isEmpty)
+          if (visibleMessages.isEmpty)
             V3DashedBox(
               palette: p,
               borderRadius: 14,
@@ -860,7 +917,7 @@ class _V3DetailDrawerState extends State<V3DetailDrawer> {
               ),
             )
           else
-            ..._discussions.map((msg) => Container(
+            ...visibleMessages.map((msg) => Container(
                   margin: const EdgeInsets.only(bottom: 10),
                   padding: const EdgeInsets.all(12),
                   decoration: BoxDecoration(
@@ -887,8 +944,20 @@ class _V3DetailDrawerState extends State<V3DetailDrawer> {
                             Row(
                               mainAxisAlignment: MainAxisAlignment.spaceBetween,
                               children: [
-                                Text(V3Tokens.cleanPersonName(msg.authorName),
-                                    style: V3Tokens.bodyMedium(p)),
+                                Wrap(
+                                  spacing: 6,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  children: [
+                                    Text(V3Tokens.cleanPersonName(msg.authorName),
+                                        style: V3Tokens.bodyMedium(p)),
+                                    if (msg.isInternalOnly)
+                                      V3Chip(
+                                        label: 'Internal',
+                                        tone: 'yellow',
+                                        palette: p,
+                                      ),
+                                  ],
+                                ),
                                 Text(V3Tokens.formatRelativeTime(msg.createdAt),
                                     style: V3Tokens.caption(p)),
                               ],
@@ -902,41 +971,99 @@ class _V3DetailDrawerState extends State<V3DetailDrawer> {
                   ),
                 )),
           const SizedBox(height: 12),
-          Container(
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: p.bgSecondary,
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: p.borderDefault),
-            ),
-            child: Column(
-              children: [
-                TextField(
-                  controller: _commentCtrl,
-                  maxLines: 2,
-                  style: V3Tokens.bodyMedium(p),
-                  decoration: InputDecoration(
-                    isDense: true,
-                    border: InputBorder.none,
-                    hintText: 'Add review note or @mention a teammate…',
-                    hintStyle: V3Tokens.bodyRegular(p, color: p.textTertiary),
+          if (!canPostAny)
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: p.bgSecondary,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: p.borderDefault),
+              ),
+              child: Text(
+                'Read-only stakeholders can inspect review and client comments but cannot post replies.',
+                style: V3Tokens.caption(p),
+              ),
+            )
+          else
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: p.bgSecondary,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: p.borderDefault),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  TextField(
+                    controller: _commentCtrl,
+                    maxLines: 2,
+                    style: V3Tokens.bodyMedium(p),
+                    decoration: InputDecoration(
+                      isDense: true,
+                      border: InputBorder.none,
+                      hintText: _commentInternalOnly && orgCaps.canPostInternalNotes
+                          ? 'Add internal agency note (hidden from external guests)…'
+                          : 'Add comment or @mention a teammate…',
+                      hintStyle: V3Tokens.bodyRegular(p, color: p.textTertiary),
+                    ),
                   ),
-                ),
-                const SizedBox(height: 8),
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: V3Button(
-                    label: _sendingComment ? 'Sending…' : 'Post note',
-                    icon: Icons.send_outlined,
-                    small: true,
-                    variant: V3ButtonVariant.primary,
-                    palette: p,
-                    onTap: _sendingComment ? null : _postComment,
+                  const SizedBox(height: 8),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      if (orgCaps.canPostInternalNotes)
+                        InkWell(
+                          onTap: () => setState(
+                            () => _commentInternalOnly = !_commentInternalOnly,
+                          ),
+                          borderRadius: BorderRadius.circular(8),
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(minHeight: 36),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 6),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    _commentInternalOnly
+                                        ? Icons.visibility_off_outlined
+                                        : Icons.public_rounded,
+                                    size: 15,
+                                    color: _commentInternalOnly
+                                        ? p.chipColors('yellow').fg
+                                        : p.iconSecondary,
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Text(
+                                    _commentInternalOnly ? 'Internal only' : 'Client visible',
+                                    style: V3Tokens.caption(
+                                      p,
+                                      color: _commentInternalOnly
+                                          ? p.chipColors('yellow').fg
+                                          : p.textSecondary,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        )
+                      else
+                        const SizedBox.shrink(),
+                      V3Button(
+                        label: _sendingComment ? 'Sending…' : 'Post note',
+                        icon: Icons.send_outlined,
+                        small: true,
+                        variant: V3ButtonVariant.primary,
+                        palette: p,
+                        onTap: _sendingComment ? null : _postComment,
+                      ),
+                    ],
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
-          ),
         ],
       );
     }

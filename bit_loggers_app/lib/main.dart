@@ -1,4 +1,6 @@
+import 'package:flutter/foundation.dart' show VoidCallback, kDebugMode;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
 import 'core/app_lifecycle_manager.dart';
 import 'models/models.dart';
@@ -15,6 +17,7 @@ import 'screens/sync_hub_screen.dart';
 import 'screens/campaign_detail_screen.dart';
 import 'v2/v2_shell.dart';
 import 'v2/v2_tokens.dart';
+import 'v3/v3_auth_onboarding.dart';
 import 'v3/v3_shell.dart';
 import 'v3/v3_tokens.dart';
 
@@ -25,20 +28,35 @@ void main() {
 }
 
 class BitLoggersApp extends StatefulWidget {
-  const BitLoggersApp({super.key});
+  final ApiService? api;
+  final bool? skipAuthGate;
+
+  const BitLoggersApp({super.key, this.api, this.skipAuthGate});
 
   @override
   State<BitLoggersApp> createState() => _BitLoggersAppState();
 }
 
 class _BitLoggersAppState extends State<BitLoggersApp> {
-  final ApiService _sharedApi = ApiService();
+  static const MethodChannel _hardwareChannel =
+      MethodChannel('com.bitloggers.martech/hardware_bridge');
+
+  late final ApiService _sharedApi;
   late String _appVersion; // 'v1' | 'v2' | 'v3'
   bool _v3Dark = false;
+  bool _authChecking = true;
+  bool _authenticated = false;
+  VoidCallback? _unsubAuthExpired;
+
+  String? _pendingInviteToken;
+  String? _pendingResetToken;
+  String? _pendingVerifyToken;
 
   @override
   void initState() {
     super.initState();
+    _sharedApi = widget.api ?? ApiService();
+
     final vParam = Uri.base.queryParameters['v'];
     final themeParam = Uri.base.queryParameters['theme'];
     if (vParam == '1') {
@@ -62,15 +80,101 @@ class _BitLoggersAppState extends State<BitLoggersApp> {
       AppTheme.setThemeById(themeParam);
     }
 
+    _extractAuthParams(Uri.base);
+
     final roleParam = Uri.base.queryParameters['role'];
-    if (roleParam != null && roleParam.toLowerCase() == 'reviewer') {
+    if (kDebugMode && roleParam != null && roleParam.toLowerCase() == 'reviewer') {
       _sharedApi.currentUser = User(
         id: 'usr-reviewer-1',
         name: 'Marcus Vance (Reviewer)',
         email: 'marcus.reviewer@bitloggers.com',
         role: 'reviewer',
+        orgId: 'org-demo-bitloggers',
       );
+      _authenticated = true;
+      _authChecking = false;
     }
+
+    _unsubAuthExpired = _sharedApi.subscribeAuthExpired(() {
+      if (!mounted) return;
+      setState(() {
+        _authenticated = false;
+        _authChecking = false;
+      });
+    });
+
+    _listenForNativeDeepLinks();
+
+    if (widget.skipAuthGate == true) {
+      _authenticated = true;
+      _authChecking = false;
+    } else if (_authChecking) {
+      _bootstrapSession();
+    }
+  }
+
+  @override
+  void dispose() {
+    _unsubAuthExpired?.call();
+    super.dispose();
+  }
+
+  void _extractAuthParams(Uri uri) {
+    final q = uri.queryParameters;
+    final invite = q['invite'] ?? (uri.path.contains('invite') ? q['token'] : null);
+    final reset = q['reset'] ?? (uri.path.contains('reset') ? q['token'] : null);
+    final verify = q['verify'] ?? (uri.path.contains('verify') ? q['token'] : null);
+    if (invite != null && invite.isNotEmpty) _pendingInviteToken = invite;
+    if (reset != null && reset.isNotEmpty) _pendingResetToken = reset;
+    if (verify != null && verify.isNotEmpty) _pendingVerifyToken = verify;
+  }
+
+  void _listenForNativeDeepLinks() {
+    _hardwareChannel.setMethodCallHandler((call) async {
+      if (call.method == 'onDeepLink' && call.arguments is String) {
+        _handleIncomingDeepLink(call.arguments as String);
+      }
+    });
+    _hardwareChannel.invokeMethod<String>('getInitialDeepLink').then((raw) {
+      if (raw != null && raw.isNotEmpty && mounted) {
+        _handleIncomingDeepLink(raw);
+      }
+    }).catchError((_) {
+      // Headless web/unit test hosts do not bind the Android Intent channel.
+    });
+  }
+
+  void _handleIncomingDeepLink(String rawUri) {
+    final uri = Uri.tryParse(rawUri);
+    if (uri == null || !mounted) return;
+    setState(() {
+      _extractAuthParams(uri);
+      if ((_pendingResetToken ?? '').isNotEmpty ||
+          (_pendingVerifyToken ?? '').isNotEmpty ||
+          (!_authenticated && (_pendingInviteToken ?? '').isNotEmpty)) {
+        _authenticated = false;
+        _authChecking = false;
+      }
+    });
+  }
+
+  Future<void> _bootstrapSession() async {
+    if ((_pendingResetToken ?? '').isNotEmpty ||
+        (_pendingVerifyToken ?? '').isNotEmpty) {
+      if (mounted) {
+        setState(() {
+          _authenticated = false;
+          _authChecking = false;
+        });
+      }
+      return;
+    }
+    final restored = await _sharedApi.restoreAuthSession();
+    if (!mounted) return;
+    setState(() {
+      _authenticated = restored != null;
+      _authChecking = false;
+    });
   }
 
   void _setAppVersion(String version) {
@@ -108,7 +212,35 @@ class _BitLoggersAppState extends State<BitLoggersApp> {
         final ThemeData activeTheme;
         final Widget activeHome;
 
-        if (_appVersion == 'v3') {
+        if (_authChecking) {
+          activeTheme = V3Tokens.buildThemeData(v3Palette);
+          activeHome = Scaffold(
+            backgroundColor: v3Palette.bgFull,
+            body: Center(
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                color: v3Palette.accent500,
+              ),
+            ),
+          );
+        } else if (!_authenticated) {
+          activeTheme = V3Tokens.buildThemeData(v3Palette);
+          activeHome = V3AuthOnboardingScreen(
+            api: _sharedApi,
+            palette: v3Palette,
+            isDark: _v3Dark,
+            onToggleDark: (dark) => setState(() => _v3Dark = dark),
+            initialInviteToken: _pendingInviteToken,
+            initialResetToken: _pendingResetToken,
+            initialVerifyToken: _pendingVerifyToken,
+            onAuthenticated: (_) => setState(() {
+              _authenticated = true;
+              _pendingInviteToken = null;
+              _pendingResetToken = null;
+              _pendingVerifyToken = null;
+            }),
+          );
+        } else if (_appVersion == 'v3') {
           activeTheme = V3Tokens.buildThemeData(v3Palette);
           activeHome = V3Shell(
             api: _sharedApi,
@@ -118,6 +250,10 @@ class _BitLoggersAppState extends State<BitLoggersApp> {
             initialSection: _v3SectionFromQuery(),
             initialPipelineView: Uri.base.queryParameters['pview'] ?? 'board',
             initialGovernanceTab: Uri.base.queryParameters['gtab'] ?? 'audit',
+            onSignedOut: () => setState(() => _authenticated = false),
+            onSessionUpdated: () async {
+              if (mounted) setState(() {});
+            },
           );
         } else if (_appVersion == 'v2') {
           activeTheme = V2Tokens.buildThemeData();

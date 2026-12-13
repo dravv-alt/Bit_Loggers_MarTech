@@ -1,6 +1,8 @@
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import '../core/mobile_permission_manager.dart';
 import '../models/models.dart';
+import '../state/campaign_state_machine.dart';
 import 'v3_components.dart';
 import 'v3_tokens.dart';
 
@@ -34,6 +36,9 @@ class V3Sidebar extends StatefulWidget {
   final ValueChanged<String> onSwitchVersion;
   final VoidCallback? onCloseDrawer;
   final int searchFocusTrigger;
+  final WorkspaceOrganization? organization;
+  final VoidCallback? onOpenOrgSettings;
+  final VoidCallback? onSignOut;
 
   const V3Sidebar({
     super.key,
@@ -52,6 +57,9 @@ class V3Sidebar extends StatefulWidget {
     this.mobileDrawer = false,
     this.onCloseDrawer,
     this.searchFocusTrigger = 0,
+    this.organization,
+    this.onOpenOrgSettings,
+    this.onSignOut,
   });
 
   @override
@@ -86,35 +94,42 @@ class _V3SidebarState extends State<V3Sidebar> {
     super.dispose();
   }
 
-  List<V3NavItemDef> get _primaryItems => [
-        V3NavItemDef(
-          key: 'pipeline',
-          label: 'Pipeline',
-          icon: Icons.view_kanban_outlined,
-          badge: widget.pipelineCount,
-        ),
-        const V3NavItemDef(
-          key: 'calendar',
-          label: 'Calendar',
-          icon: Icons.calendar_today_outlined,
-        ),
+  List<V3NavItemDef> get _primaryItems {
+    final orgCaps = CampaignStateMachine.evaluateOrgCapabilities(
+      widget.currentUser,
+      spendCeilingUsd: widget.organization?.spendCeilingUsd ?? 50000.0,
+    );
+    return [
+      V3NavItemDef(
+        key: 'pipeline',
+        label: 'Pipeline',
+        icon: Icons.view_kanban_outlined,
+        badge: widget.pipelineCount,
+      ),
+      const V3NavItemDef(
+        key: 'calendar',
+        label: 'Calendar',
+        icon: Icons.calendar_today_outlined,
+      ),
+      if (orgCaps.canViewCrossClientAnalytics)
         const V3NavItemDef(
           key: 'analytics',
           label: 'Analytics',
           icon: Icons.bar_chart_rounded,
         ),
-        V3NavItemDef(
-          key: 'notifications',
-          label: 'Notifications',
-          icon: Icons.notifications_none_rounded,
-          badge: widget.unreadCount > 0 ? widget.unreadCount : null,
-        ),
-        const V3NavItemDef(
-          key: 'governance',
-          label: 'Governance & QA',
-          icon: Icons.verified_user_outlined,
-        ),
-      ];
+      V3NavItemDef(
+        key: 'notifications',
+        label: 'Notifications',
+        icon: Icons.notifications_none_rounded,
+        badge: widget.unreadCount > 0 ? widget.unreadCount : null,
+      ),
+      const V3NavItemDef(
+        key: 'governance',
+        label: 'Governance & QA',
+        icon: Icons.verified_user_outlined,
+      ),
+    ];
+  }
 
   void _openSettingsDialog() {
     final p = widget.palette;
@@ -563,10 +578,17 @@ class _V3SidebarState extends State<V3Sidebar> {
               _buildNavTile(
                 p: p,
                 icon: Icons.settings_outlined,
-                label: 'Settings',
+                label: 'Workspace & Roles',
                 selected: false,
                 collapsed: isCol,
-                onTap: _openSettingsDialog,
+                onTap: () {
+                  if (widget.mobileDrawer) widget.onCloseDrawer?.call();
+                  if (widget.onOpenOrgSettings != null) {
+                    widget.onOpenOrgSettings!();
+                  } else {
+                    _openSettingsDialog();
+                  }
+                },
               ),
               const SizedBox(height: 10),
 
@@ -614,13 +636,13 @@ class _V3SidebarState extends State<V3Sidebar> {
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Text(
-                                    'CampaignGrid v3',
+                                    widget.organization?.name ?? 'CampaignGrid v3',
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: V3Tokens.bodyMedium(p),
                                   ),
                                   Text(
-                                    '${widget.currentUser.role} · BoardUI',
+                                    roleDisplayLabel(widget.currentUser.role),
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: V3Tokens.caption(p),
@@ -675,53 +697,115 @@ class _V3SidebarState extends State<V3Sidebar> {
   }
 
   Widget _buildUserMenu(V3Palette p) {
-    return PopupMenuButton<User>(
-      tooltip: 'Switch active user',
+    return PopupMenuButton<String>(
+      tooltip: 'Workspace account & role',
       color: p.bgPrimary,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(14),
         side: BorderSide(color: p.borderDefault),
       ),
-      onSelected: widget.onSelectUser,
-      itemBuilder: (_) => widget.users.map((u) {
-        final active = u.id == widget.currentUser.id;
-        return PopupMenuItem<User>(
-          value: u,
+      onSelected: (val) {
+        if (val == '__settings__') {
+          if (widget.mobileDrawer) widget.onCloseDrawer?.call();
+          if (widget.onOpenOrgSettings != null) {
+            widget.onOpenOrgSettings!();
+          } else {
+            _openSettingsDialog();
+          }
+          return;
+        }
+        if (val == '__signout__') {
+          if (widget.mobileDrawer) widget.onCloseDrawer?.call();
+          widget.onSignOut?.call();
+          return;
+        }
+        if (kDebugMode && val.startsWith('user:')) {
+          final uid = val.substring(5);
+          for (final u in widget.users) {
+            if (u.id == uid) {
+              widget.onSelectUser(u);
+              break;
+            }
+          }
+        }
+      },
+      itemBuilder: (_) => [
+        PopupMenuItem<String>(
+          value: '__settings__',
           child: Row(
             children: [
-              _buildUserAvatar(p, u),
-              const SizedBox(width: 9),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      V3Tokens.cleanPersonName(u.name),
-                      style: V3Tokens.bodyMedium(
-                        p,
-                        color: active ? p.accentText : p.textPrimary,
-                      ),
-                    ),
-                    Text(u.role, style: V3Tokens.caption(p)),
-                  ],
-                ),
-              ),
-              if (active) Icon(Icons.check_rounded, size: 16, color: p.accent500),
+              Icon(Icons.apartment_outlined, size: 16, color: p.iconSecondary),
+              const SizedBox(width: 8),
+              Text('Workspace & Hierarchy', style: V3Tokens.bodyMedium(p)),
             ],
           ),
-        );
-      }).toList(),
+        ),
+        if (widget.onSignOut != null)
+          PopupMenuItem<String>(
+            value: '__signout__',
+            child: Row(
+              children: [
+                Icon(Icons.logout_rounded, size: 16, color: p.iconSecondary),
+                const SizedBox(width: 8),
+                Text('Sign out', style: V3Tokens.bodyMedium(p)),
+              ],
+            ),
+          ),
+        if (kDebugMode && widget.users.isNotEmpty) ...[
+          const PopupMenuDivider(),
+          ...widget.users.map((u) {
+            final active = u.id == widget.currentUser.id;
+            return PopupMenuItem<String>(
+              value: 'user:${u.id}',
+              child: Row(
+                children: [
+                  _buildUserAvatar(p, u),
+                  const SizedBox(width: 9),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          V3Tokens.cleanPersonName(u.name),
+                          style: V3Tokens.bodyMedium(
+                            p,
+                            color: active ? p.accentText : p.textPrimary,
+                          ),
+                        ),
+                        Text(roleDisplayLabel(u.role), style: V3Tokens.caption(p)),
+                      ],
+                    ),
+                  ),
+                  if (active) Icon(Icons.check_rounded, size: 16, color: p.accent500),
+                ],
+              ),
+            );
+          }),
+        ],
+      ],
       child: Row(
         children: [
           _buildUserAvatar(p, widget.currentUser),
           const SizedBox(width: 8),
           Expanded(
-            child: Text(
-              V3Tokens.cleanPersonName(widget.currentUser.name),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: V3Tokens.bodyMedium(p),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  V3Tokens.cleanPersonName(widget.currentUser.name),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: V3Tokens.bodyMedium(p),
+                ),
+                Text(
+                  roleDisplayLabel(widget.currentUser.role),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: V3Tokens.caption(p),
+                ),
+              ],
             ),
           ),
           Icon(Icons.unfold_more_rounded, size: 15, color: p.iconSecondary),
