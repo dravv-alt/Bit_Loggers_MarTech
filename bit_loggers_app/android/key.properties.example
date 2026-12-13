@@ -1,0 +1,6 @@
+# Copy this file to android/key.properties (never commit android/key.properties or *.jks)
+# OR supply CG_KEYSTORE_PATH / CG_KEYSTORE_PASSWORD / CG_KEY_ALIAS / CG_KEY_PASSWORD in CI.
+storePassword=CHANGE_ME_UPLOAD_STORE_PASSWORD
+keyPassword=CHANGE_ME_UPLOAD_KEY_PASSWORD
+keyAlias=upload
+storeFile=../upload-keystore.jks

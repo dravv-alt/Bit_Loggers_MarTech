@@ -55,10 +55,21 @@
 	<string>CampaignGrid uses the microphone for hands-free voice-to-brief AI dictation and review voice notes.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>CampaignGrid uses speech recognition to transcribe spoken campaign goals directly into proposal drafts.</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.bitloggers.campaigngrid</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>campaigngrid</string>
+			</array>
+		</dict>
+	</array>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsArbitraryLoads</key>
-		<true/>
+		<false/>
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
